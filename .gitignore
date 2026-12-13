@@ -2,3 +2,4 @@
 repos_for_training/work/
 *.bak
 __pycache__/
+repos_for_training/data/
