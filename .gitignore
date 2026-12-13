@@ -1,0 +1,4 @@
+.venv/
+repos_for_training/work/
+*.bak
+__pycache__/
