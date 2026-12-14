@@ -1,17 +1,36 @@
 # holes.py explained
 
 > Status: covers steps **A1** (types, `split_lines`, `split`), **A2** (AST helpers and the
-> `function_body` strategy) and **A3** (`check_invariants`). The end-to-end worked example and the
-> quiz are added as the next steps are built.
+> `function_body` strategy), **A3** (`check_invariants`) and **A4** (`decode_source`, `parse`,
+> `check_source`, golden fixtures, stdlib corpus test). **A5** in progress: `function_body_no_doc`
+> done; `block`, `tail`, `statement_span` next. The end-to-end worked example and the quiz are
+> added as the next steps are built.
 
 ## 1. Overview
 
 `holes.py` decides **where the gaps go** in a Python file and cuts the file around them. It is
 the only place that knows what a "hole" is. It is pure: it never reads files or runs anything,
 so it can be checked on thousands of files without risk. For scale: on the Python 3.12 standard
-library (1,797 parseable files), `function_body` finds 50,114 holes and skips 1,117 functions
-(725 trivial bodies, 243 one-liners, 149 abstract methods). `check_invariants` finds 0 violations
-in those holes (about 3 minutes on 16 cores).
+library (1,798 parseable files), `function_body` finds 50,114 holes and skips 1,117 functions
+(725 trivial bodies, 243 one-liners, 149 abstract methods). `function_body_no_doc` finds the same
+50,114 (the only function it accepts and `function_body` skips, `"Doc."; code` on one line, never
+occurs there). `check_invariants` finds 0 violations in all of them (the corpus test,
+`pytest -m corpus`, about 3 minutes per strategy on 16 cores).
+
+**How it is tested** (`tests/test_holes.py`):
+
+- unit tests per function (the "Tests:" line of each function below);
+- **golden tests**: `tests/fixtures/*.py` are 13 small tricky files (CRLF, tabs, form feed, no
+  final newline, comments, decorators, one-liners, semicolons, nesting, async, skipped
+  functions). Their expected holes are written by hand in `GOLDEN`, for every registered
+  strategy: a new strategy fails `test_golden_holes` until its expected holes are written. Every
+  hole must also pass `check_source` (`test_golden_holes_pass_invariants`);
+- **corpus test** (`-m corpus`, excluded from the normal run): every strategy on every `.py`
+  file of the standard library, zero violations allowed.
+
+`.gitattributes` marks `tests/fixtures/**` as `-text`, so git (`core.autocrlf=true` on Windows)
+never converts their line endings, and `test_fixtures_keep_their_special_bytes` fails if anything
+rewrites them anyway.
 
 **Inputs:** a source file as one `str`, exactly as stored on disk (`\r\n`, tabs, form feeds and
 all).
@@ -266,6 +285,74 @@ last line without a line break -> `target` has no final line break; CRLF and tab
 `test_split_hole_past_end_raises`, `test_split_round_trip` (Hypothesis: random text and random
 valid hole, checks `prefix + target + suffix == source` and the line counts).
 
+### Decoding and parsing
+
+#### `decode_source`
+
+**Purpose:** turn the bytes of a `.py` file into text exactly as Python reads it, line endings
+kept, and say which encoding to use to write it back.
+
+**Signature:** `decode_source(data: bytes) -> tuple[str, str]`
+
+- `data`: raw file content (the caller does `path.read_bytes()`; the function stays pure).
+- returns `(text, encoding)`; `text.encode(encoding) == data` always holds.
+- raises `SyntaxError` (unknown codec in the cookie, BOM contradicting it, or invalid UTF-8 on
+  the first two lines without a cookie) or `UnicodeDecodeError` (invalid bytes further down).
+
+**Example:**
+
+```python
+>>> decode_source(b'\xef\xbb\xbfx = 1\r\n')        # BOM + CRLF
+('x = 1\r\n', 'utf-8-sig')                           # BOM removed, \r\n kept
+>>> decode_source(b"# -*- coding: latin-1 -*-\nname = '\xe9'\n")
+("# -*- coding: latin-1 -*-\nname = '\xe9'\n", 'iso-8859-1')
+```
+
+(`'\xe9'` is the character e-acute; `latin-1` is normalised to its official name `iso-8859-1`.)
+
+**Logic:**
+
+1. `encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)`: the standard library's
+   own implementation of PEP 263 (it reads at most two lines: a coding cookie may only be on
+   line 1 or 2).
+2. `return data.decode(encoding), encoding`: `bytes.decode` never touches line endings.
+
+**Why:**
+
+- **Not `open(path).read()`:** text mode translates `\r\n` to `\n` (so the CRLF fixture would
+  be tested as LF, and B4 would write the file back with different bytes), and it uses the
+  platform's default encoding instead of the file's declared one.
+- **Not `tokenize.open(path)`:** it detects the encoding correctly but also opens in text mode
+  with newline translation.
+- **Returning the encoding:** `verify` (B4) must write the stubbed file and then restore the
+  original byte for byte. With `utf-8-sig`, encoding re-adds the BOM that decoding removed.
+
+**Edge cases:** a BOM (`utf-8-sig`), a latin-1 cookie (one stdlib file needs it: the corpus
+went from 1,797 to 1,798 files when this replaced plain UTF-8 decoding), invalid bytes (raise).
+
+**Tests:** `test_decode_source` (3 cases, each also checks the exact round trip),
+`test_decode_source_errors`; used by the golden and corpus tests to read files.
+
+#### `parse`
+
+**Purpose:** `ast.parse` without `SyntaxWarning` noise.
+
+**Signature:** `parse(source: str) -> ast.Module`; raises `SyntaxError` (or `ValueError` for
+null bytes on Python 3.11) like `ast.parse`.
+
+**Example:** `parse('pattern = "\\d+"\n')` returns the tree silently, where `ast.parse` prints
+`SyntaxWarning: invalid escape sequence '\d'` (Python 3.12+).
+
+**Logic:** `ast.parse` inside `warnings.catch_warnings()` with
+`warnings.simplefilter("ignore", SyntaxWarning)`; the filter is restored on exit.
+
+**Why:** old code has many non-raw strings like `"\d"`. They are valid, but each parse prints a
+warning, and checking holes parses the same file once per hole: the first stdlib run printed
+hundreds of identical lines. Only `SyntaxWarning` is silenced, and only during parsing. All
+parsing in `holes.py` goes through this function.
+
+**Tests:** `test_parse_silences_syntax_warnings` (also shows that plain `ast.parse` does warn).
+
 ### AST helpers
 
 Small functions that answer one question about one `ast` node. They are public (no leading
@@ -481,39 +568,77 @@ else is ignored. It never looks inside a function.
 
 **Tests:** `test_function_body_qualnames`.
 
-### Strategy `function_body`
+### Strategies `function_body` and `function_body_no_doc`
+
+The two strategies find the same functions and differ only in where the hole starts:
+
+```
+def mean(xs):                                          <- prefix for both
+    """Return the arithmetic mean of a non-empty list."""   <- prefix (function_body)
+                                                            <- HOLE   (function_body_no_doc)
+    if not xs:                                         <- HOLE for both
+        raise ValueError("empty list")
+    return sum(xs) / len(xs)
+```
+
+So they share one implementation, `scan_function_bodies(source, include_docstring)`.
+
+#### `_hole_body`
+
+**Purpose:** return the statements of a function that go into its hole.
+
+**Signature:** `_hole_body(node, include_docstring: bool) -> list[ast.stmt]`
+
+**Example:** for `def mean(xs):\n    """Mean."""\n    return sum(xs) / len(xs)\n` (the `src` of
+the `scan_function_bodies` example below), the statement types returned are `['Return']` with
+`include_docstring=False` and `['Expr', 'Return']` with `include_docstring=True` (a docstring is
+an `Expr` statement).
+
+**Logic:** the whole `node.body` if `include_docstring` or if the first statement is not a
+docstring; otherwise `node.body[1:]`.
+
+**Why:** the one place where the two strategies differ, so that the skip rules and the hole
+start can't drift apart between them.
 
 #### `_function_skip_reason`
 
-**Purpose:** decide whether a function is unfit for a `function_body` hole.
+**Purpose:** decide whether a function is unfit for a `function_body(_no_doc)` hole.
 
-**Signature:** `_function_skip_reason(node, lines: list[str]) -> str | None`: the reason, or
-`None` if the function is fine. Private (leading underscore): only `scan_function_bodies` uses it.
+**Signature:** `_function_skip_reason(node, lines: list[str], include_docstring: bool = False) -> str | None`:
+the reason, or `None` if the function is fine. Private (leading underscore): only
+`scan_function_bodies` uses it.
 
 **Logic (order matters, the first matching reason wins):**
 
 1. any decorator is `abstractmethod` -> `"abstractmethod"`;
 2. `not starts_its_line(node.body[0], lines)` -> `"one-liner"`: the first statement (docstring
    or code) is on the `def` line, so no line holds only the body;
-3. `body` = the statements after the docstring; `all(is_trivial(s) for s in body)` ->
-   `"trivial body"`. `all([])` is `True`, so a docstring-only body lands here too;
-4. `not starts_its_line(body[0], lines)` -> `"statement on the docstring line"`
-   (`"Doc."; return 1`);
+3. `code` = the statements after the docstring; `all(is_trivial(s) for s in code)` ->
+   `"trivial body"`. `all([])` is `True`, so a docstring-only body lands here too. Judged on the
+   code in **both** strategies: a docstring plus `pass` has nothing to implement either way;
+4. `body = _hole_body(node, include_docstring)`; `not starts_its_line(body[0], lines)` ->
+   `"statement on the docstring line"` (`"Doc."; return 1`). Can only happen without
+   `include_docstring`: with it, `body[0]` is `node.body[0]`, which step 2 already proved starts
+   its line. That is why `semi_doc` in `semicolons.py` is skipped by `function_body` but gets a
+   hole from `function_body_no_doc`;
 5. otherwise `None`.
 
 **Why this order:** step 2 must come before step 4 so that a one-liner gets the clearer reason.
 Step 3 must come before step 4 because step 4 reads `body[0]`, which doesn't exist for a
 docstring-only body.
 
-**Tests:** `test_function_body_skips_with_reasons` (one case per reason).
+**Tests:** `test_function_body_skips_with_reasons` (one case per reason),
+`test_function_body_no_doc_skips_with_reasons`.
 
 #### `scan_function_bodies`
 
-**Purpose:** find the `function_body` holes of a file, and the skipped functions with reasons.
+**Purpose:** find the holes of a file for either strategy, and the skipped functions with reasons.
 
-**Signature:** `scan_function_bodies(source: str) -> tuple[list[Hole], list[Skip]]`
+**Signature:**
+`scan_function_bodies(source: str, include_docstring: bool = False) -> tuple[list[Hole], list[Skip]]`
 
 - `source`: full text of a Python file.
+- `include_docstring`: `False` -> holes of kind `"function_body"`, `True` -> `"function_body_no_doc"`.
 - returns: holes in file order, and skips in file order.
 - raises: `SyntaxError` if the source doesn't parse (on Python 3.11, null bytes give
   `ValueError` instead).
@@ -526,40 +651,50 @@ docstring-only body.
 >>> scan_function_bodies(src)
 ([Hole(start=3, end=3, indent='    ', kind='function_body', qualname='mean')],
  [Skip(qualname='todo', line=4, reason='trivial body')])
+>>> scan_function_bodies(src, include_docstring=True)
+([Hole(start=2, end=3, indent='    ', kind='function_body_no_doc', qualname='mean')],
+ [Skip(qualname='todo', line=4, reason='trivial body')])
 ```
 
 **Logic:**
 
-1. `tree = ast.parse(source)`, `lines = split_lines(source)`.
+1. `kind` from `include_docstring`; `tree = parse(source)`, `lines = split_lines(source)`.
 2. For each `(node, qualname)` from `iter_functions(tree.body)`:
-   - `reason = _function_skip_reason(node, lines)`; if there is one, record a `Skip` and continue;
-   - `body` = statements after the docstring (if any);
-   - `start = first_line(body[0])`: first line of the first real statement, decorators included;
+   - `reason = _function_skip_reason(node, lines, include_docstring)`; if there is one, record a
+     `Skip` and continue;
+   - `start = first_line(_hole_body(node, include_docstring)[0])`: first line of the first
+     statement of the hole, decorators included;
    - `end = node.end_lineno`: the last line of the function is the last line of its body;
    - `indent = leading_whitespace(lines[start - 1])`;
-   - append `Hole(start, end, indent, "function_body", qualname)`.
+   - append `Hole(start, end, indent, kind, qualname)`.
 3. Return `sorted(holes), skips`.
 
 **Why:**
 
-- **Docstring excluded from the hole:** it stays in the prefix and acts as the specification the
-  model implements (spec A2). The `function_body_no_doc` strategy (A5) will be the variant that
-  hides it.
-- **Comments before the first statement stay in the prefix**, because `start` is the line of the
-  first *statement*. They act as extra hints. Comments after the last statement go to the suffix,
-  because `end_lineno` is the end of the last statement.
+- **`function_body`, docstring excluded:** it stays in the prefix and acts as the specification
+  the model implements (spec A2).
+- **`function_body_no_doc`, docstring included:** a harder task. The model sees only the
+  signature (name, parameters, annotations, decorators) and must infer what the function does
+  from its name and the surrounding code. Comparing the two (Part C) shows how much the docstring
+  helps.
+- **Comments before the first statement of the hole stay in the prefix**, because `start` is the
+  line of a *statement*. With `function_body` that means comments after the docstring; with
+  `function_body_no_doc`, only comments between the `def` line and the docstring. Comments after
+  the last statement go to the suffix, because `end_lineno` is the end of the last statement.
 - **Parse errors are not caught here:** the module stays pure and honest; the caller (`extract.py`)
   decides to skip the file and records why.
 - **Returning skips as well:** see `Skip`.
 
 **Edge cases:** CRLF and tabs (the `indent` is copied from the file); multi-line strings inside
-the body (covered by `end_lineno`); async functions; nested classes.
+the body (covered by `end_lineno`); async functions; nested classes; functions without a
+docstring (both strategies give the same lines).
 
-**Tests:** all `test_function_body_*` tests.
+**Tests:** all `test_function_body_*` and `test_function_body_no_doc_*` tests, and
+`test_golden_holes` on the 13 fixtures for each strategy.
 
 #### `function_body`
 
-**Purpose:** the strategy itself: one hole per function/method body, docstring excluded.
+**Purpose:** strategy `"function_body"`: one hole per function/method body, docstring excluded.
 
 **Signature:** `function_body(source: str) -> list[Hole]`, raises `SyntaxError` like
 `scan_function_bodies`.
@@ -575,6 +710,27 @@ so the tests and `extract.py` can call any strategy the same way.
 
 **Tests:** `test_function_body_registered`, `test_function_body_minicalc`,
 `test_function_body_qualnames`.
+
+#### `function_body_no_doc`
+
+**Purpose:** strategy `"function_body_no_doc"`: like `function_body`, but the docstring is in
+the hole.
+
+**Signature:** `function_body_no_doc(source: str) -> list[Hole]`, raises `SyntaxError` like
+`scan_function_bodies`.
+
+**Example:** with the same `src`,
+`function_body_no_doc(src) == [Hole(start=2, end=3, indent='    ', kind='function_body_no_doc', qualname='mean')]`.
+For the `minicalc` file, the prefix of `mean` is just `"def mean(xs):\n"`.
+
+**Logic:** `return scan_function_bodies(source, include_docstring=True)[0]`, registered as
+`STRATEGIES["function_body_no_doc"]`.
+
+**Tests:** `test_function_body_no_doc_registered`, `test_function_body_no_doc_minicalc`,
+`test_function_body_no_doc_comment_before_docstring_stays_in_prefix`,
+`test_function_body_no_doc_without_docstring_matches_function_body`,
+`test_function_body_no_doc_skips_with_reasons`, plus the golden tests (`GOLDEN["function_body_no_doc"]`)
+and the corpus test.
 
 ### Invariants
 
@@ -805,6 +961,51 @@ a buggy `split` with `monkeypatch`), `test_invariant_parse`, `test_invariant_stu
 `test_invariant_indent_alone`, `test_invariant_boundary_only`, `test_invariant_boundary_cuts_a_statement`,
 `test_invariant_trivial`, `test_invariant_determinism_unknown_strategy`,
 `test_invariant_determinism_flaky_strategy`, `test_invariant_determinism_crashing_strategy`.
+
+#### `check_source`
+
+**Purpose:** run one strategy on one source and check everything about its output.
+
+**Signature:** `check_source(source: str, kind: str) -> tuple[list[Hole], list[str]] | None`
+
+- returns `(holes, violations)`, each violation prefixed with its hole
+  (`"L3-5 mean: boundary: ..."`); `None` if the source does not parse.
+- raises `KeyError` for an unknown strategy name.
+
+**Example:**
+
+```python
+>>> check_source(minicalc_src, "function_body")
+([Hole(start=3, end=5, indent='    ', kind='function_body', qualname='mean'),
+  Hole(start=8, end=10, indent='    ', kind='function_body', qualname='log_call')], [])
+>>> check_source("def f(:\n", "function_body")
+None
+```
+
+**Logic:**
+
+1. `info = SourceInfo(source)`; if `info.tree is None`, return `None`.
+2. `found = strategy(source)`; if a second run `!= found`, add
+   `"determinism: two runs of the strategy return different lists"`.
+3. For each hole, `check_invariants(source, hole, info)`, prefixing each violation with
+   `L<start>-<end> <qualname>`.
+
+**Why:**
+
+- **Two full runs compared as lists:** `check_invariants` checks determinism per hole with a
+  set ("this hole comes back"), which misses a strategy that returns the same holes in a
+  different order. Order matters because it decides the order of tasks in the output files.
+- **`None` for unparsable sources:** the corpus contains files that are deliberately invalid
+  (tests of the parser itself, or syntax newer than the running Python). That isn't a
+  strategy bug, so it is not a violation; the caller counts these files as skipped.
+- **A top-level function of plain data:** `ProcessPoolExecutor` sends work to other processes
+  by pickling the function *by name* and its arguments. A module-level function in `holes.py`
+  with `str` arguments can be found and run there; a lambda or a method of a test class can't.
+  That is what lets the corpus test use all 16 cores.
+
+**Tests:** `test_check_source`, `test_check_source_detects_unstable_order` (a strategy that
+returns the same holes in flipped order on every other call), the golden tests and the corpus
+test.
 
 ## 3. Worked example (toy repo `minicalc`)
 

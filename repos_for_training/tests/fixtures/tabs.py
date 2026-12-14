@@ -1,0 +1,12 @@
+def clamp(x, lo, hi):
+	"""Clamp x into [lo, hi]."""
+	if x < lo:
+		return lo
+	if x > hi:
+		return hi
+	return x
+
+
+class Box:
+	def size(self):
+		return len(self.items)

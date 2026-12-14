@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import dataclasses
+import itertools
 import pathlib
+import sys
+import sysconfig
 import textwrap
+import warnings
 
 import pytest
 from hypothesis import given
@@ -18,7 +23,11 @@ from holes import (
     Skip,
     SourceInfo,
     check_invariants,
+    check_source,
+    decode_source,
     function_body,
+    function_body_no_doc,
+    parse,
     scan_function_bodies,
     split,
     split_lines,
@@ -37,6 +46,11 @@ def code(text: str) -> str:
 def fb(start: int, end: int, indent: str, qualname: str) -> Hole:
     """Shorthand for an expected function_body hole."""
     return Hole(start, end, indent, "function_body", qualname)
+
+
+def nd(start: int, end: int, indent: str, qualname: str) -> Hole:
+    """Shorthand for an expected function_body_no_doc hole."""
+    return Hole(start, end, indent, "function_body_no_doc", qualname)
 
 
 # ---------------------------------------------------------------- hygiene
@@ -395,6 +409,57 @@ def test_function_body_syntax_error_propagates() -> None:
         function_body("def f(:\n    return 1\n")
 
 
+# ---------------------------------------------------------------- A5: function_body_no_doc
+
+
+def test_function_body_no_doc_registered() -> None:
+    assert STRATEGIES["function_body_no_doc"] is function_body_no_doc
+
+
+def test_function_body_no_doc_minicalc() -> None:
+    found = function_body_no_doc(MINICALC)
+    assert found == [nd(2, 5, "    ", "mean"), nd(7, 10, "    ", "log_call")]
+    prefix, target, _ = split(MINICALC, found[0])
+    assert prefix == "def mean(xs):\n"  # only the signature is visible
+    assert target.startswith('    """Return the arithmetic mean of a non-empty list."""\n')
+
+
+def test_function_body_no_doc_comment_before_docstring_stays_in_prefix() -> None:
+    source = code('''
+        def f():
+            # a comment before the docstring
+            """Doc."""
+            return 1
+    ''')
+    assert function_body_no_doc(source) == [nd(3, 4, "    ", "f")]
+
+
+def test_function_body_no_doc_without_docstring_matches_function_body() -> None:
+    source = "def f(x):\n    y = x * 2\n    return y\n"
+    assert [(h.start, h.end, h.qualname) for h in function_body_no_doc(source)] == \
+           [(h.start, h.end, h.qualname) for h in function_body(source)]
+
+
+def test_function_body_no_doc_skips_with_reasons() -> None:
+    source = code('''
+        def one(): """Doc."""; return 1
+        def doc_only():
+            """Only a docstring."""
+        def doc_pass():
+            """Doc."""
+            pass
+        def semi():
+            """Doc."""; return 1
+    ''')
+    found, skips = scan_function_bodies(source, include_docstring=True)
+    assert found == [nd(8, 8, "    ", "semi")]  # the docstring line is a whole line of the hole
+    assert skips == [
+        Skip("one", 1, "one-liner"),
+        Skip("doc_only", 2, "trivial body"),  # trivial is judged on the code, not the docstring
+        Skip("doc_pass", 4, "trivial body"),
+    ]
+
+
 # ---------------------------------------------------------------- A3: check_invariants
 
 
@@ -575,3 +640,219 @@ def test_source_info_reruns_strategy_once_per_file(monkeypatch: pytest.MonkeyPat
 def test_source_info_must_match_source() -> None:
     with pytest.raises(ValueError, match="different source"):
         check_invariants(MINICALC, fb(3, 5, "    ", "mean"), SourceInfo("x = 1\n"))
+
+
+# ---------------------------------------------------------------- A4: decode_source, parse, check_source
+
+
+@pytest.mark.parametrize(
+    ("data", "text", "encoding"),
+    [
+        (b"x = 1\r\n", "x = 1\r\n", "utf-8"),  # \r\n kept (open() in text mode would drop the \r)
+        (b"\xef\xbb\xbfx = 1\n", "x = 1\n", "utf-8-sig"),  # BOM removed from the text...
+        (b"# -*- coding: latin-1 -*-\nname = '\xe9'\n", "# -*- coding: latin-1 -*-\nname = '\xe9'\n", "iso-8859-1"),
+    ],
+    ids=["utf8-crlf", "bom", "latin1-cookie"],
+)
+def test_decode_source(data: bytes, text: str, encoding: str) -> None:
+    assert decode_source(data) == (text, encoding)
+    assert text.encode(encoding) == data  # ...and re-added by encoding: exact bytes back
+
+
+def test_decode_source_errors() -> None:
+    # A latin-1 byte without a cookie is invalid UTF-8. On the first two lines detect_encoding
+    # sees it (it reads them to look for a cookie) and raises SyntaxError; further down, only
+    # the final decode sees it and raises UnicodeDecodeError.
+    with pytest.raises(SyntaxError):
+        decode_source(b"name = '\xe9'\n")
+    with pytest.raises(UnicodeDecodeError):
+        decode_source(b"a = 1\nb = 2\nname = '\xe9'\n")
+    with pytest.raises(SyntaxError):
+        decode_source(b"# -*- coding: no-such-codec -*-\n")
+
+
+def test_parse_silences_syntax_warnings() -> None:
+    source = 'pattern = "\\d+"\n'  # "\d" is an invalid escape: valid code, but Python warns
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        parse(source)
+    assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]
+    if sys.version_info >= (3, 12):  # show that plain ast.parse does warn (3.11 used DeprecationWarning)
+        with pytest.warns(SyntaxWarning):
+            ast.parse(source)
+
+
+def test_check_source() -> None:
+    assert check_source(MINICALC, "function_body") == (function_body(MINICALC), [])
+    assert check_source("def f(:\n", "function_body") is None  # unparsable: nothing to check
+    with pytest.raises(KeyError):
+        check_source(MINICALC, "nope")
+
+
+def test_check_source_detects_unstable_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def shuffled(source: str) -> list[Hole]:
+        calls.append(1)  # same holes every time, but the order flips: still not deterministic
+        found = [Hole(h.start, h.end, h.indent, "shuffled", h.qualname) for h in function_body(source)]
+        return found if len(calls) % 2 else found[::-1]
+
+    monkeypatch.setitem(STRATEGIES, "shuffled", shuffled)
+    _, violations = check_source(MINICALC, "shuffled")
+    assert violations == ["determinism: two runs of the strategy return different lists"]
+
+
+# ---------------------------------------------------------------- A4: golden fixtures
+
+FIXTURES = PROJECT / "tests" / "fixtures"
+FIXTURE_NAMES = sorted(p.name for p in FIXTURES.glob("*.py"))
+
+
+def read_fixture(name: str) -> str:
+    """Read a fixture exactly as stored (bytes -> text, line endings kept)."""
+    return decode_source((FIXTURES / name).read_bytes())[0]
+
+
+# Expected holes, written by hand by counting lines in tests/fixtures/*.py. Every registered
+# strategy needs an entry for every fixture: a new strategy fails test_golden_holes until its
+# expected holes are written here.
+GOLDEN: dict[str, dict[str, list[Hole]]] = {
+    "function_body": {
+        "async_def.py": [
+            fb(6, 7, "    ", "fetch"),
+            fb(12, 13, "        ", "Client.get"),  # async with
+            fb(16, 17, "        ", "Client.stream"),  # async for + yield
+        ],
+        "comment_after_docstring.py": [
+            fb(4, 7, "    ", "scale"),  # the comment on line 3 stays in the prefix
+            fb(12, 15, "    ", "total"),  # no docstring: the comment on line 11 stays too
+        ],
+        "crlf.py": [fb(5, 5, "        ", "Counter.__init__"), fb(9, 10, "        ", "Counter.add")],
+        "decorated_first_statement.py": [fb(6, 10, "    ", "make_logger")],  # starts at @functools.wraps
+        "decorated_multiline_signature.py": [fb(15, 16, "    ", "combine")],
+        "formfeed.py": [fb(2, 2, "    ", "first"), fb(5, 5, "    ", "second")],  # \f on line 3 is not a line break
+        "multiline_string.py": [fb(3, 8, "    ", "render"), fb(12, 14, "    ", "banner")],
+        "nested.py": [
+            fb(6, 6, "            ", "Outer.Inner.value"),
+            fb(9, 16, "        ", "Outer.method"),  # helper and Local are inside, not holes
+            fb(20, 23, "    ", "factory"),  # Made.m is inside a function: not a hole
+        ],
+        "no_final_newline.py": [fb(3, 3, "    ", "last")],
+        "one_liners.py": [fb(6, 6, "        ", "Point.double")],  # identity, doc_only, norm skipped
+        "semicolons.py": [fb(2, 3, "    ", "swap")],  # semi_doc skipped: code on the docstring line
+        "skipped.py": [fb(30, 30, "    ", "real")],  # abstract, NotImplementedError, ..., overloads, pass
+        "tabs.py": [fb(3, 7, "\t", "clamp"), fb(12, 12, "\t\t", "Box.size")],
+    },
+    # Same functions, but a hole now starts AT the docstring when there is one. Functions
+    # without a docstring get exactly the same hole as above.
+    "function_body_no_doc": {
+        "async_def.py": [
+            nd(5, 7, "    ", "fetch"),  # docstring on line 5
+            nd(12, 13, "        ", "Client.get"),
+            nd(16, 17, "        ", "Client.stream"),
+        ],
+        "comment_after_docstring.py": [
+            nd(2, 7, "    ", "scale"),  # docstring + comment + code
+            nd(12, 15, "    ", "total"),  # no docstring: the comment on line 11 stays in the prefix
+        ],
+        "crlf.py": [nd(5, 5, "        ", "Counter.__init__"), nd(8, 10, "        ", "Counter.add")],
+        "decorated_first_statement.py": [nd(5, 10, "    ", "make_logger")],
+        "decorated_multiline_signature.py": [nd(14, 16, "    ", "combine")],
+        "formfeed.py": [nd(2, 2, "    ", "first"), nd(5, 5, "    ", "second")],
+        "multiline_string.py": [nd(2, 8, "    ", "render"), nd(12, 14, "    ", "banner")],
+        "nested.py": [
+            nd(6, 6, "            ", "Outer.Inner.value"),
+            nd(9, 16, "        ", "Outer.method"),
+            nd(20, 23, "    ", "factory"),
+        ],
+        "no_final_newline.py": [nd(2, 3, "    ", "last")],
+        "one_liners.py": [nd(6, 6, "        ", "Point.double")],
+        "semicolons.py": [
+            nd(2, 3, "    ", "swap"),
+            nd(7, 8, "    ", "semi_doc"),  # NOT skipped here: the hole starts at the docstring
+        ],
+        "skipped.py": [nd(29, 30, "    ", "real")],  # parse(x): docstring + pass is still trivial
+        "tabs.py": [nd(2, 7, "\t", "clamp"), nd(12, 12, "\t\t", "Box.size")],
+    },
+}
+
+STRATEGY_FIXTURE_PAIRS = [(s, f) for s in sorted(STRATEGIES) for f in FIXTURE_NAMES]
+
+
+@pytest.mark.parametrize(("strategy", "fixture"), STRATEGY_FIXTURE_PAIRS)
+def test_golden_holes(strategy: str, fixture: str) -> None:
+    if fixture not in GOLDEN.get(strategy, {}):
+        pytest.fail(f"no golden holes for strategy {strategy!r} on {fixture}: write them in GOLDEN")
+    assert STRATEGIES[strategy](read_fixture(fixture)) == GOLDEN[strategy][fixture]
+
+
+@pytest.mark.parametrize(("strategy", "fixture"), STRATEGY_FIXTURE_PAIRS)
+def test_golden_holes_pass_invariants(strategy: str, fixture: str) -> None:
+    result = check_source(read_fixture(fixture), strategy)
+    assert result is not None, "fixtures must parse"
+    assert result[1] == []
+
+
+def test_golden_has_no_stale_entries() -> None:
+    for strategy, by_fixture in GOLDEN.items():
+        assert strategy in STRATEGIES, f"GOLDEN has holes for unknown strategy {strategy!r}"
+        assert sorted(by_fixture) == FIXTURE_NAMES, f"GOLDEN[{strategy!r}] does not match tests/fixtures/"
+
+
+def test_fixtures_keep_their_special_bytes() -> None:
+    # Guards against git (core.autocrlf) or an editor silently rewriting the fixtures, which
+    # would make the golden tests pass without testing what they claim. See .gitattributes.
+    data = {name: (FIXTURES / name).read_bytes() for name in FIXTURE_NAMES}
+    assert data["crlf.py"].count(b"\r\n") == 10
+    assert all(b"\r" not in content for name, content in data.items() if name != "crlf.py")
+    assert b"\t" in data["tabs.py"]
+    assert b"\x0c" in data["formfeed.py"]
+    assert not data["no_final_newline.py"].endswith(b"\n")
+
+
+# ---------------------------------------------------------------- A4: standard library corpus
+
+
+def stdlib_sources() -> tuple[dict[pathlib.Path, str], int]:
+    """Every decodable .py file of the running Python's standard library.
+
+    Returns:
+        tuple[dict[pathlib.Path, str], int]: path -> text, and the number of files that could
+            not be decoded (some test files have deliberately broken encodings).
+    """
+    root = pathlib.Path(sysconfig.get_paths()["stdlib"])
+    sources, undecodable = {}, 0
+    for path in sorted(root.rglob("*.py")):
+        if {"site-packages", "dist-packages"} & set(path.parts):
+            continue  # third-party packages installed inside the stdlib folder: not the stdlib
+        try:
+            sources[path] = decode_source(path.read_bytes())[0]
+        except (SyntaxError, UnicodeDecodeError):
+            undecodable += 1
+    return sources, undecodable
+
+
+@pytest.mark.corpus
+@pytest.mark.parametrize("strategy", sorted(STRATEGIES))
+def test_corpus_stdlib_zero_violations(strategy: str, capsys: pytest.CaptureFixture[str]) -> None:
+    sources, undecodable = stdlib_sources()
+    paths = list(sources)
+    n_parsed = n_holes = 0
+    failures = []
+    # One process per CPU core. check_source is a top-level function of plain data, so the
+    # worker processes can import and call it. map keeps the input order, so zip is safe.
+    with concurrent.futures.ProcessPoolExecutor() as pool:
+        results = pool.map(check_source, (sources[p] for p in paths), itertools.repeat(strategy), chunksize=8)
+        for path, result in zip(paths, results):
+            if result is None:
+                continue  # does not parse with this Python (e.g. deliberately broken test files)
+            found, violations = result
+            n_parsed += 1
+            n_holes += len(found)
+            failures += [f"{path}: {v}" for v in violations]
+    with capsys.disabled():  # show the counts even without -s
+        print(f"\n[corpus {strategy}] {n_parsed} files checked "
+              f"({len(paths) - n_parsed} unparsable and {undecodable} undecodable skipped), "
+              f"{n_holes} holes, {len(failures)} violations")
+    assert n_holes > 0, "the corpus test checked nothing"
+    assert not failures, "\n".join(failures[:20])

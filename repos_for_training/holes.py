@@ -15,7 +15,10 @@ Vocabulary:
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
+import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 
@@ -145,6 +148,58 @@ def split(source: str, hole: Hole) -> tuple[str, str, str]:
     target = "".join(lines[hole.start - 1 : hole.end])
     suffix = "".join(lines[hole.end :])
     return prefix, target, suffix
+
+
+# ---------------------------------------------------------------- decoding and parsing
+
+
+def decode_source(data: bytes) -> tuple[str, str]:
+    """Turn the bytes of a .py file into text exactly as Python reads it, line endings kept.
+
+    Pure (bytes in, text out): the caller reads the file. Writing the text back with the
+    returned encoding, `text.encode(encoding)`, gives the original bytes again.
+
+    Args:
+        data (bytes): the raw content of a .py file.
+
+    Returns:
+        tuple[str, str]: (text, encoding). encoding is what Python itself would use: the PEP 263
+            cookie (`# -*- coding: latin-1 -*-`) if there is one, "utf-8-sig" if the file starts
+            with a UTF-8 byte order mark (the mark is removed from text, and re-added by
+            encoding with "utf-8-sig"), else "utf-8".
+
+    Raises:
+        SyntaxError: if the coding cookie names an unknown encoding, a BOM contradicts it, or
+            one of the first two lines (which detect_encoding reads itself) is not valid UTF-8
+            and there is no cookie.
+        UnicodeDecodeError: if bytes after the first two lines are not valid in the encoding.
+    """
+    # detect_encoding reads at most the first two lines, the only place a cookie may appear.
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+    # bytes.decode never translates line endings (unlike open() in text mode), so \r\n stays.
+    return data.decode(encoding), encoding
+
+
+def parse(source: str) -> ast.Module:
+    """ast.parse, without SyntaxWarning noise.
+
+    Old code is full of things like "\\d" in non-raw strings, which make ast.parse print a
+    SyntaxWarning for every parse. Not our concern (the code is valid), and parsing every hole's
+    stub repeats the warning thousands of times, so it is silenced here and only here.
+
+    Args:
+        source (str): Python source text.
+
+    Returns:
+        ast.Module: the parsed tree.
+
+    Raises:
+        SyntaxError: if source is not valid Python for the running interpreter.
+        ValueError: on Python 3.11 if source contains null bytes (3.12+ raises SyntaxError).
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(source)
 
 
 # ---------------------------------------------------------------- AST helpers
@@ -279,15 +334,34 @@ def iter_functions(body: list[ast.stmt], prefix: str = "") -> Iterator[tuple[ast
             yield from iter_functions(node.body, prefix + node.name + ".")
 
 
-# ---------------------------------------------------------------- strategy: function_body
+# ---------------------------------------------------------------- strategies: function_body(_no_doc)
 
 
-def _function_skip_reason(node: ast.FunctionDef | ast.AsyncFunctionDef, lines: list[str]) -> str | None:
-    """Decide whether a function is unfit for a function_body hole.
+def _hole_body(node: ast.FunctionDef | ast.AsyncFunctionDef, include_docstring: bool) -> list[ast.stmt]:
+    """Return the statements of a function that go into its hole.
+
+    Args:
+        node (ast.FunctionDef | ast.AsyncFunctionDef): the function.
+        include_docstring (bool): True for function_body_no_doc (docstring in the hole),
+            False for function_body (docstring stays in the prefix).
+
+    Returns:
+        list[ast.stmt]: the whole body, or the body without its docstring. May be empty (a
+            docstring-only body without include_docstring).
+    """
+    if include_docstring or not is_docstring(node.body[0]):
+        return node.body
+    return node.body[1:]
+
+
+def _function_skip_reason(node: ast.FunctionDef | ast.AsyncFunctionDef, lines: list[str],
+                          include_docstring: bool = False) -> str | None:
+    """Decide whether a function is unfit for a function_body(_no_doc) hole.
 
     Args:
         node (ast.FunctionDef | ast.AsyncFunctionDef): the function.
         lines (list[str]): split_lines of the source the node was parsed from.
+        include_docstring (bool): whether the docstring is part of the hole (see _hole_body).
 
     Returns:
         str | None: the reason to skip it, or None if it is fine.
@@ -296,24 +370,32 @@ def _function_skip_reason(node: ast.FunctionDef | ast.AsyncFunctionDef, lines: l
         return "abstractmethod"  # its body is a placeholder by design
     if not starts_its_line(node.body[0], lines):
         return "one-liner"  # body on the def line: no whole line holds only the body
-    body = node.body[1:] if is_docstring(node.body[0]) else node.body
-    if all(is_trivial(s) for s in body):  # all([]) is True: a docstring-only body is trivial
+    # Trivial is judged on the code only: a docstring plus `pass` is trivial in both strategies.
+    code = node.body[1:] if is_docstring(node.body[0]) else node.body
+    if all(is_trivial(s) for s in code):  # all([]) is True: a docstring-only body is trivial
         return "trivial body"
+    body = _hole_body(node, include_docstring)
     if not starts_its_line(body[0], lines):
-        return "statement on the docstring line"  # `"""Doc."""; x = 1`
+        # `"""Doc."""; x = 1`. Only possible without include_docstring: with it, body[0] is
+        # node.body[0], which the one-liner check above already proved starts its line.
+        return "statement on the docstring line"
     return None
 
 
-def scan_function_bodies(source: str) -> tuple[list[Hole], list[Skip]]:
-    """Find function_body holes, and the functions skipped with their reasons.
+def scan_function_bodies(source: str, include_docstring: bool = False) -> tuple[list[Hole], list[Skip]]:
+    """Find function_body (or function_body_no_doc) holes, and the skipped functions.
 
     Hole = the body of each module-level function and each method (classes nested in classes
-    included), WITHOUT the docstring: the docstring stays in the prefix as the specification.
-    start = first line of the first statement after the docstring, end = node.end_lineno.
-    Comments between the docstring and that statement stay in the prefix.
+    included). end = node.end_lineno. start depends on include_docstring:
+      False ("function_body"): first line of the first statement after the docstring; the
+          docstring, and comments between it and that statement, stay in the prefix as the
+          specification.
+      True ("function_body_no_doc"): first line of the body, docstring included; the model
+          only sees the signature (and comments between the def line and the docstring).
 
     Args:
         source (str): full text of a Python file.
+        include_docstring (bool): see above. Default False.
 
     Returns:
         tuple[list[Hole], list[Skip]]: holes in file order, and the skipped functions.
@@ -322,19 +404,19 @@ def scan_function_bodies(source: str) -> tuple[list[Hole], list[Skip]]:
         SyntaxError: if source is not valid Python for the running interpreter (also raised
             for null bytes on Python >= 3.12; Python 3.11 raises ValueError for those).
     """
-    tree = ast.parse(source)
+    kind = "function_body_no_doc" if include_docstring else "function_body"
+    tree = parse(source)
     lines = split_lines(source)
     holes: list[Hole] = []
     skips: list[Skip] = []
     for node, qualname in iter_functions(tree.body):
-        reason = _function_skip_reason(node, lines)
+        reason = _function_skip_reason(node, lines, include_docstring)
         if reason:
             skips.append(Skip(qualname, node.lineno, reason))
             continue
-        body = node.body[1:] if is_docstring(node.body[0]) else node.body
-        start = first_line(body[0])
+        start = first_line(_hole_body(node, include_docstring)[0])
         holes.append(Hole(start=start, end=node.end_lineno, indent=leading_whitespace(lines[start - 1]),
-                          kind="function_body", qualname=qualname))
+                          kind=kind, qualname=qualname))
     return sorted(holes), skips  # iter_functions is already in file order; sorting makes it explicit
 
 
@@ -356,7 +438,26 @@ def function_body(source: str) -> list[Hole]:
     return scan_function_bodies(source)[0]
 
 
+def function_body_no_doc(source: str) -> list[Hole]:
+    """Strategy "function_body_no_doc": like function_body, but the docstring is in the hole.
+
+    The model sees only the signature (name, parameters, annotations, decorators) and must
+    write the docstring too. Harder than function_body: the spec is no longer given.
+
+    Args:
+        source (str): full text of a Python file.
+
+    Returns:
+        list[Hole]: holes in file order.
+
+    Raises:
+        SyntaxError: if source is not valid Python (see scan_function_bodies).
+    """
+    return scan_function_bodies(source, include_docstring=True)[0]
+
+
 STRATEGIES["function_body"] = function_body
+STRATEGIES["function_body_no_doc"] = function_body_no_doc
 
 
 # ---------------------------------------------------------------- invariants
@@ -398,7 +499,7 @@ class SourceInfo:
     Attributes:
         source (str): the file text.
         lines (list[str]): split_lines(source).
-        tree (ast.Module | None): ast.parse(source), or None if it does not parse.
+        tree (ast.Module | None): parse(source), or None if it does not parse.
         parse_error (str | None): why it does not parse, or None.
         starts (dict[int, list[tuple[list[ast.stmt], int]]]): line -> (block, index) of every
             statement whose first line (decorators included) is that line.
@@ -416,7 +517,7 @@ class SourceInfo:
         self.tree: ast.Module | None = None
         self.parse_error: str | None = None
         try:
-            self.tree = ast.parse(source)
+            self.tree = parse(source)
         except (SyntaxError, ValueError) as e:  # ValueError: null bytes on Python 3.11
             self.parse_error = f"{type(e).__name__}: {e}"
         self.starts: dict[int, list[tuple[list[ast.stmt], int]]] = {}
@@ -518,7 +619,7 @@ def check_invariants(source: str, hole: Hole, info: SourceInfo | None = None) ->
     # (3) The lazy answer must parse, so that `verify` can run the tests against it and see
     # them FAIL (as opposed to the file failing to import, which proves nothing about the tests).
     try:
-        ast.parse(prefix + hole.indent + STUB + suffix)
+        parse(prefix + hole.indent + STUB + suffix)
     except (SyntaxError, ValueError) as e:
         violations.append(f"stub_parse: {type(e).__name__}: {e}")
     # (3b) (3) alone misses a wrong indent when the stub parses at another level: `pass` at
@@ -548,3 +649,36 @@ def check_invariants(source: str, hole: Hole, info: SourceInfo | None = None) ->
         except Exception as e:  # the strategy itself crashed on this source
             violations.append(f"determinism: strategy {hole.kind!r} raised {type(e).__name__}: {e}")
     return violations
+
+
+def check_source(source: str, kind: str) -> tuple[list[Hole], list[str]] | None:
+    """Run one strategy on one source and check everything about its output.
+
+    Checks that two runs of the strategy return the same list (same holes, same order), then
+    runs check_invariants on every hole. A plain top-level function of plain data, so it can run
+    in a worker process (the corpus test spreads the standard library over all CPU cores).
+
+    Args:
+        source (str): full text of a Python file.
+        kind (str): name of a strategy in STRATEGIES.
+
+    Returns:
+        tuple[list[Hole], list[str]] | None: (holes, violations), each violation prefixed with
+            its hole, e.g. "L3-5 mean: boundary: ...". None if the source does not parse
+            (there is nothing to check, and that is not the strategy's fault).
+
+    Raises:
+        KeyError: if no strategy is named `kind`.
+    """
+    strategy = STRATEGIES[kind]
+    info = SourceInfo(source)
+    if info.tree is None:
+        return None
+    found = strategy(source)
+    violations = []
+    # Order matters too: it decides the order of tasks in the output files.
+    if strategy(source) != found:
+        violations.append("determinism: two runs of the strategy return different lists")
+    for hole in found:
+        violations += [f"L{hole.start}-{hole.end} {hole.qualname}: {v}" for v in check_invariants(source, hole, info)]
+    return found, violations
