@@ -15,7 +15,9 @@ Vocabulary:
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
+import itertools
 import re
 import tokenize
 import warnings
@@ -32,8 +34,13 @@ _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z")
 # Characters Python accepts as indentation. \f (form feed) is legal at the start of a line.
 _INDENT_CHARS = " \t\f"
 _LEADING_WS = re.compile(f"[{_INDENT_CHARS}]*")
+# A line that starts (after indentation) with the keyword `elif`. \b: not `elif_count = 1`.
+_ELIF = re.compile(f"[{_INDENT_CHARS}]*elif\\b")
 
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+# Compound statements a "block" hole covers (spec A5: if/for/while/try/with). TryStar is
+# `try ... except*` (Python 3.11+). Match is left out on purpose: not in the spec.
+_BLOCK_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.With, ast.AsyncWith)
 
 
 @dataclass(frozen=True, order=True)
@@ -313,6 +320,25 @@ def is_abstractmethod(decorator: ast.expr) -> bool:
     return isinstance(decorator, ast.Attribute) and decorator.attr == "abstractmethod"
 
 
+def is_elif(stmt: ast.stmt, lines: list[str]) -> bool:
+    """Tell whether an If node is really the `elif` clause of an enclosing `if`.
+
+    ast has no Elif node: `if a: ... elif b: ...` is stored as an If whose `orelse` holds a
+    second If, positioned at the `elif` keyword (checked on Python 3.12). That inner If looks
+    like a standalone statement that starts its line, but replacing it with `pass` would turn
+    the `elif` branch into a separate statement after the `if`: a different program. Only the
+    source text tells the two apart.
+
+    Args:
+        stmt (ast.stmt): a statement node.
+        lines (list[str]): split_lines of the source the node was parsed from.
+
+    Returns:
+        bool: True if stmt is an If whose line starts (after indentation) with the `elif` keyword.
+    """
+    return isinstance(stmt, ast.If) and _ELIF.match(lines[stmt.lineno - 1]) is not None
+
+
 def iter_functions(body: list[ast.stmt], prefix: str = "") -> Iterator[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]:
     """Yield the functions defined directly in a body, and the methods of its classes.
 
@@ -456,8 +482,299 @@ def function_body_no_doc(source: str) -> list[Hole]:
     return scan_function_bodies(source, include_docstring=True)[0]
 
 
+# ---------------------------------------------------------------- strategy: block
+
+
+def block(source: str) -> list[Hole]:
+    """Strategy "block": one hole per if/for/while/try/with statement inside a function.
+
+    Every such statement found in the code of a function or method (the ones iter_functions
+    yields), at any depth, gives one hole covering the whole statement, its else/elif/except/
+    finally parts included. Nested blocks give overlapping holes (a `for` and the `if` inside
+    it); the later filters (length, tests that cover it) decide which ones become tasks.
+    Blocks inside a nested function belong to the enclosing function (same qualname), the way
+    iter_functions treats nested functions as part of their parent.
+    An `elif` is never a hole of its own (see is_elif): the whole if/elif/else chain is.
+
+    Args:
+        source (str): full text of a Python file.
+
+    Returns:
+        list[Hole]: holes of kind "block", in file order.
+
+    Raises:
+        SyntaxError: if source is not valid Python (see parse).
+    """
+    tree = parse(source)
+    lines = split_lines(source)
+    holes = []
+    for function, qualname in iter_functions(tree.body):
+        # ast.walk visits every node below the function, nested functions and classes included.
+        for node in ast.walk(function):
+            if isinstance(node, _BLOCK_NODES) and not is_elif(node, lines):
+                start = first_line(node)
+                holes.append(Hole(start=start, end=node.end_lineno, indent=leading_whitespace(lines[start - 1]),
+                                  kind="block", qualname=qualname))
+    return sorted(holes)  # ast.walk is breadth-first; sorting puts the holes in file order
+
+
+# ---------------------------------------------------------------- strategy: tail
+
+# k of the registered "tail" strategy: the hole is the last TAIL_K statements of a body.
+TAIL_K = 3
+
+
+def scan_tails(source: str, k: int = TAIL_K, kind: str = "tail") -> tuple[list[Hole], list[Skip]]:
+    """Find tail holes (the last k statements of each function body), and the skipped functions.
+
+    Same functions as function_body (iter_functions). The hole is the last k top-level
+    statements of the body; the function must have MORE than k statements besides its
+    docstring, so that at least one statement of the body stays visible above the hole (with
+    k or fewer, the tail would be the whole body, i.e. a function_body hole).
+
+    Args:
+        source (str): full text of a Python file.
+        k (int): number of statements in the hole, >= 1. Default TAIL_K (3).
+        kind (str): the name the holes are registered under ("tail" for the default k). It
+            must match the STRATEGIES key, because check_invariants re-runs STRATEGIES[kind].
+
+    Returns:
+        tuple[list[Hole], list[Skip]]: holes in file order, and the skipped functions. Skip
+            reasons: "abstractmethod", "one-liner", "trivial body", "body too short",
+            "trivial tail", "tail shares a line with the code before it".
+
+    Raises:
+        ValueError: if k < 1.
+        SyntaxError: if source is not valid Python (see parse).
+    """
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    tree = parse(source)
+    lines = split_lines(source)
+    holes: list[Hole] = []
+    skips: list[Skip] = []
+    for node, qualname in iter_functions(tree.body):
+        code = node.body[1:] if is_docstring(node.body[0]) else node.body
+        tail_stmts = code[-k:]
+        if any(is_abstractmethod(d) for d in node.decorator_list):
+            reason = "abstractmethod"
+        elif not starts_its_line(node.body[0], lines):
+            reason = "one-liner"
+        elif all(is_trivial(s) for s in code):
+            reason = "trivial body"
+        elif len(code) <= k:
+            reason = "body too short"  # the tail would be the whole body: a function_body hole
+        elif all(is_trivial(s) for s in tail_stmts):
+            reason = "trivial tail"  # e.g. `setup()` then `pass`, `...`, `raise NotImplementedError`
+        elif not starts_its_line(tail_stmts[0], lines) or code[-k - 1].end_lineno >= first_line(tail_stmts[0]):
+            # `x = a; y = x; z = y; w = z`: the tail would start in the middle of a line. These
+            # are the same two tests statement_run applies (invariant 4), so the strategy never
+            # proposes a hole the checker would reject. (The first one alone already implies the
+            # second; keeping both mirrors statement_run exactly.)
+            reason = "tail shares a line with the code before it"
+        else:
+            reason = None
+        if reason:
+            skips.append(Skip(qualname, node.lineno, reason))
+            continue
+        start = first_line(tail_stmts[0])
+        holes.append(Hole(start=start, end=node.end_lineno, indent=leading_whitespace(lines[start - 1]),
+                          kind=kind, qualname=qualname))
+    return sorted(holes), skips
+
+
+def tail(source: str) -> list[Hole]:
+    """Strategy "tail": the last TAIL_K (3) statements of each function body.
+
+    The model sees the start of the function and must finish it. To register another k, e.g. 1:
+    STRATEGIES["tail_1"] = lambda s: scan_tails(s, k=1, kind="tail_1")[0]
+
+    Args:
+        source (str): full text of a Python file.
+
+    Returns:
+        list[Hole]: holes of kind "tail", in file order.
+
+    Raises:
+        SyntaxError: if source is not valid Python (see parse).
+    """
+    return scan_tails(source)[0]
+
+
+# ---------------------------------------------------------------- strategy: statement_span
+
+# Seed of the registered "statement_span" strategy. Another seed picks other spans.
+STATEMENT_SPAN_SEED = 0
+
+
+def valid_spans(code: list[ast.stmt], lines: list[str]) -> Iterator[tuple[int, int]]:
+    """Yield every run code[i..j] that a statement_span hole may cover, in a fixed order.
+
+    A run is valid when it starts and ends on statement boundaries (the same tests as
+    statement_run, i.e. invariant 4), is not the whole body (that would be function_body), and
+    holds at least one non-trivial statement (invariant 5).
+
+    Args:
+        code (list[ast.stmt]): a function body without its docstring.
+        lines (list[str]): split_lines of the source the nodes were parsed from.
+
+    Yields:
+        tuple[int, int]: (i, j), indexes of the first and last statement of the run, i <= j,
+            ordered by i then j.
+    """
+    n = len(code)
+    # A run may start at i only if statement i starts its line and nothing before it ends there.
+    starts_ok = [starts_its_line(s, lines) and (i == 0 or code[i - 1].end_lineno < first_line(s))
+                 for i, s in enumerate(code)]
+    # A run may end at j only if the next statement starts on a later line (`a = 1; b = 2`).
+    ends_ok = [j == n - 1 or first_line(code[j + 1]) > code[j].end_lineno for j in range(n)]
+    # nontrivial_before[k] = number of non-trivial statements among code[0..k-1], so a run i..j
+    # holds nontrivial_before[j + 1] - nontrivial_before[i] of them: an O(1) test per run.
+    nontrivial_before = [0, *itertools.accumulate(not is_trivial(s) for s in code)]
+    for i in range(n):
+        if not starts_ok[i]:
+            continue
+        for j in range(i, n):
+            if j - i + 1 == n:
+                break  # the whole body: that is function_body's hole, not a span
+            if ends_ok[j] and nontrivial_before[j + 1] > nontrivial_before[i]:
+                yield i, j
+
+
+def span_choice(seed: int, qualname: str, function_text: str, n_choices: int) -> int:
+    """Pick a number in [0, n_choices) deterministically from a hash.
+
+    Same arguments, same answer, on any machine and any Python version. Not random.Random,
+    whose randrange/choice are not guaranteed to give the same results across Python versions
+    (only random() is), and not hash(), which changes at every run for strings.
+
+    Args:
+        seed (int): the strategy's seed; another seed gives another (equally valid) choice.
+        qualname (str): the function's qualname.
+        function_text (str): the function's own source text (def line to last line).
+        n_choices (int): how many options there are, >= 1.
+
+    Returns:
+        int: an index in [0, n_choices).
+    """
+    # "\0" separates the fields so that ("ab", "c") and ("a", "bc") hash differently.
+    # surrogatepass: never fails on odd strings (decode_source never produces them anyway).
+    key = f"{seed}\0{qualname}\0{function_text}".encode("utf-8", "surrogatepass")
+    digest = int.from_bytes(hashlib.sha256(key).digest(), "big")  # a 256-bit integer
+    # The modulo bias is negligible: 2**256 is astronomically larger than n_choices.
+    return digest % n_choices
+
+
+def scan_statement_spans(source: str, seed: int = STATEMENT_SPAN_SEED,
+                         kind: str = "statement_span") -> tuple[list[Hole], list[Skip]]:
+    """Find statement_span holes (one run of consecutive statements per function), and skips.
+
+    Same functions as function_body (iter_functions). For each one, every valid run of its
+    top-level statements (valid_spans: 1 statement up to the whole body minus one, on statement
+    boundaries, not only placeholders) is equally likely; span_choice picks one from a hash of
+    the seed, the qualname and the function's text, so the choice is deterministic.
+
+    Args:
+        source (str): full text of a Python file.
+        seed (int): changes which span is picked. Default STATEMENT_SPAN_SEED (0).
+        kind (str): the name the holes are registered under; must match the STRATEGIES key
+            (check_invariants re-runs STRATEGIES[kind]).
+
+    Returns:
+        tuple[list[Hole], list[Skip]]: holes in file order, and the skipped functions. Skip
+            reasons: "abstractmethod", "one-liner", "trivial body", "body too short" (fewer
+            than 2 statements: no run is shorter than the whole body), "no valid span".
+
+    Raises:
+        SyntaxError: if source is not valid Python (see parse).
+    """
+    tree = parse(source)
+    lines = split_lines(source)
+    holes: list[Hole] = []
+    skips: list[Skip] = []
+    for node, qualname in iter_functions(tree.body):
+        code = node.body[1:] if is_docstring(node.body[0]) else node.body
+        if any(is_abstractmethod(d) for d in node.decorator_list):
+            reason = "abstractmethod"
+        elif not starts_its_line(node.body[0], lines):
+            reason = "one-liner"
+        elif all(is_trivial(s) for s in code):
+            reason = "trivial body"
+        elif len(code) < 2:
+            reason = "body too short"
+        else:
+            # Count first, then walk again to the chosen index: no list of all runs is built,
+            # which matters for the rare functions with hundreds of statements (n^2 runs).
+            n_spans = sum(1 for _ in valid_spans(code, lines))
+            reason = None if n_spans else "no valid span"  # e.g. `a = 1; b = 2` on one line
+        if reason:
+            skips.append(Skip(qualname, node.lineno, reason))
+            continue
+        function_text = "".join(lines[first_line(node) - 1 : node.end_lineno])
+        index = span_choice(seed, qualname, function_text, n_spans)
+        i, j = next(itertools.islice(valid_spans(code, lines), index, None))
+        start = first_line(code[i])
+        holes.append(Hole(start=start, end=code[j].end_lineno, indent=leading_whitespace(lines[start - 1]),
+                          kind=kind, qualname=qualname))
+    return sorted(holes), skips
+
+
+def statement_span(source: str) -> list[Hole]:
+    """Strategy "statement_span": one seeded-random run of consecutive statements per function.
+
+    The model sees the code before and after the run, inside and around the function. To
+    register another seed: STRATEGIES["statement_span_1"] =
+    lambda s: scan_statement_spans(s, seed=1, kind="statement_span_1")[0]
+
+    Args:
+        source (str): full text of a Python file.
+
+    Returns:
+        list[Hole]: holes of kind "statement_span", in file order.
+
+    Raises:
+        SyntaxError: if source is not valid Python (see parse).
+    """
+    return scan_statement_spans(source)[0]
+
+
 STRATEGIES["function_body"] = function_body
 STRATEGIES["function_body_no_doc"] = function_body_no_doc
+STRATEGIES["block"] = block
+STRATEGIES["tail"] = tail
+STRATEGIES["statement_span"] = statement_span
+
+# The strategies that can also say why they skipped a function (their scan_* function), by the
+# same name as in STRATEGIES. A strategy missing here (block) simply reports no skips.
+SCANNERS: dict[str, Callable[[str], tuple[list[Hole], list[Skip]]]] = {
+    "function_body": scan_function_bodies,
+    "function_body_no_doc": lambda s: scan_function_bodies(s, include_docstring=True),
+    "tail": scan_tails,
+    "statement_span": scan_statement_spans,
+}
+
+
+def scan(source: str, kind: str) -> tuple[list[Hole], list[Skip]]:
+    """Run the strategy named `kind` and also return its skipped functions, when it has them.
+
+    For debugging and statistics (extract.py writes the skips to data/debug/). The holes are
+    always exactly STRATEGIES[kind](source) (a test checks it on every fixture).
+
+    Args:
+        source (str): full text of a Python file.
+        kind (str): a key of STRATEGIES.
+
+    Returns:
+        tuple[list[Hole], list[Skip]]: the holes, and the skips ([] for a strategy without a
+            scan_* function, such as block).
+
+    Raises:
+        KeyError: if no strategy is named `kind`.
+        SyntaxError: if source is not valid Python (see parse).
+    """
+    if kind in SCANNERS:
+        return SCANNERS[kind](source)
+    return STRATEGIES[kind](source), []
 
 
 # ---------------------------------------------------------------- invariants
@@ -521,9 +838,9 @@ class SourceInfo:
         except (SyntaxError, ValueError) as e:  # ValueError: null bytes on Python 3.11
             self.parse_error = f"{type(e).__name__}: {e}"
         self.starts: dict[int, list[tuple[list[ast.stmt], int]]] = {}
-        for block in statement_blocks(self.tree) if self.tree else []:
-            for i, stmt in enumerate(block):
-                self.starts.setdefault(first_line(stmt), []).append((block, i))
+        for stmts in statement_blocks(self.tree) if self.tree else []:
+            for i, stmt in enumerate(stmts):
+                self.starts.setdefault(first_line(stmt), []).append((stmts, i))
         self._reruns: dict[str, frozenset[Hole]] = {}  # strategy name -> its holes, cached
 
     def rerun(self, kind: str) -> frozenset[Hole]:
@@ -560,17 +877,19 @@ def statement_run(info: SourceInfo, hole: Hole) -> list[ast.stmt] | None:
         list[ast.stmt] | None: statements i..j, or None if the hole does not start and end on
             statement boundaries (or the source does not parse).
     """
-    for block, i in info.starts.get(hole.start, []):
-        if i > 0 and block[i - 1].end_lineno >= hole.start:
+    for stmts, i in info.starts.get(hole.start, []):
+        if i > 0 and stmts[i - 1].end_lineno >= hole.start:
             continue  # `a = 1; b = 2` with i at b: a shares the first line, so it would be cut
-        if not starts_its_line(block[i], info.lines):
+        if not starts_its_line(stmts[i], info.lines):
             continue  # e.g. `if x: y = 1` with i at `y = 1`: the `if x:` is on the same line
-        for j in range(i, len(block)):
-            if block[j].end_lineno > hole.end:
+        if is_elif(stmts[i], info.lines):
+            continue  # an elif clause is part of its `if` statement, not a statement of its own
+        for j in range(i, len(stmts)):
+            if stmts[j].end_lineno > hole.end:
                 break  # statement j runs past the hole: it would be cut
-            next_starts_after = j + 1 == len(block) or first_line(block[j + 1]) > hole.end
-            if block[j].end_lineno == hole.end and next_starts_after:
-                return block[i : j + 1]
+            next_starts_after = j + 1 == len(stmts) or first_line(stmts[j + 1]) > hole.end
+            if stmts[j].end_lineno == hole.end and next_starts_after:
+                return stmts[i : j + 1]
     return None
 
 

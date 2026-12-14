@@ -22,17 +22,25 @@ from holes import (
     Hole,
     Skip,
     SourceInfo,
+    block,
     check_invariants,
     check_source,
     decode_source,
     function_body,
     function_body_no_doc,
+    is_elif,
     parse,
     scan_function_bodies,
+    scan_statement_spans,
+    scan_tails,
+    span_choice,
     split,
     split_lines,
     statement_blocks,
     statement_run,
+    statement_span,
+    tail,
+    valid_spans,
 )
 
 PROJECT = pathlib.Path(__file__).resolve().parent.parent  # repos_for_training/
@@ -51,6 +59,21 @@ def fb(start: int, end: int, indent: str, qualname: str) -> Hole:
 def nd(start: int, end: int, indent: str, qualname: str) -> Hole:
     """Shorthand for an expected function_body_no_doc hole."""
     return Hole(start, end, indent, "function_body_no_doc", qualname)
+
+
+def bl(start: int, end: int, indent: str, qualname: str) -> Hole:
+    """Shorthand for an expected block hole."""
+    return Hole(start, end, indent, "block", qualname)
+
+
+def tl(start: int, end: int, indent: str, qualname: str) -> Hole:
+    """Shorthand for an expected tail hole."""
+    return Hole(start, end, indent, "tail", qualname)
+
+
+def sp(start: int, end: int, indent: str, qualname: str) -> Hole:
+    """Shorthand for an expected statement_span hole."""
+    return Hole(start, end, indent, "statement_span", qualname)
 
 
 # ---------------------------------------------------------------- hygiene
@@ -460,6 +483,225 @@ def test_function_body_no_doc_skips_with_reasons() -> None:
     ]
 
 
+# ---------------------------------------------------------------- A5: block
+
+ELIF_SOURCE = code('''
+    def f(x):
+        if x == 1:
+            a = 1
+        elif x == 2:
+            a = 2
+        else:
+            a = 3
+        return a
+''')
+
+
+def test_is_elif() -> None:
+    info = SourceInfo(ELIF_SOURCE)
+    top_if = info.tree.body[0].body[0]
+    elif_node = top_if.orelse[0]  # ast stores `elif` as an If inside the outer If's orelse
+    assert isinstance(elif_node, ast.If)
+    assert is_elif(elif_node, info.lines)
+    assert not is_elif(top_if, info.lines)
+    assert not is_elif(info.tree.body[0].body[1], info.lines)  # `return a`: not an If at all
+    # An `if` nested in an else block is a real statement, not an elif.
+    nested = SourceInfo("if a:\n    x = 1\nelse:\n    if b:\n        x = 2\n")
+    assert not is_elif(nested.tree.body[0].orelse[0], nested.lines)
+    # `elif_count` is a name, not the keyword.
+    assert not is_elif(ast.parse("elif_count = 1").body[0], ["elif_count = 1"])
+
+
+def test_invariant_boundary_rejects_a_hole_starting_at_elif() -> None:
+    # Found while designing `block`: this hole passed every structural check before is_elif
+    # existed, yet its stub turns the elif branch into a separate `pass` after the if.
+    hole = fb(4, 7, "    ", "f")  # elif .. end of else
+    assert codes(check_invariants(ELIF_SOURCE, hole)) == ["boundary", "determinism"]
+
+
+def test_block_registered() -> None:
+    assert STRATEGIES["block"] is block
+
+
+def test_block_minicalc() -> None:
+    assert block(MINICALC) == [bl(3, 4, "    ", "mean")]  # log_call has no block
+
+
+def test_block_elif_chain_is_one_hole() -> None:
+    assert block(ELIF_SOURCE) == [bl(2, 7, "    ", "f")]
+
+
+def test_block_ignores_module_level_and_class_level_code() -> None:
+    source = code('''
+        if DEBUG:
+            LEVEL = 1
+        class A:
+            for name in ("x", "y"):
+                locals()[name] = 0
+            def m(self):
+                with lock:
+                    return 1
+    ''')
+    assert block(source) == [bl(7, 8, "        ", "A.m")]
+
+
+# ---------------------------------------------------------------- A5: tail
+
+
+def test_tail_registered() -> None:
+    assert STRATEGIES["tail"] is tail
+
+
+def test_tail_minicalc_bodies_are_too_short() -> None:
+    found, skips = scan_tails(MINICALC)  # mean has 2 statements, log_call 3: none has more than 3
+    assert found == []
+    assert skips == [Skip("mean", 1, "body too short"), Skip("log_call", 6, "body too short")]
+
+
+def test_tail_other_k() -> None:
+    found, skips = scan_tails(MINICALC, k=2, kind="tail_2")
+    assert found == [Hole(9, 10, "    ", "tail_2", "log_call")]  # print(msg) and return msg
+    assert skips == [Skip("mean", 1, "body too short")]
+    found, _ = scan_tails(MINICALC, k=1, kind="tail_1")
+    assert found == [Hole(5, 5, "    ", "tail_1", "mean"), Hole(10, 10, "    ", "tail_1", "log_call")]
+
+
+def test_tail_skips_with_reasons() -> None:
+    source = code('''
+        class A:
+            @abstractmethod
+            def run(self):
+                a = 1
+                b = 2
+                c = 3
+                return a
+        def one(): a = 1; b = 2; c = 3; return a
+        def placeholders():
+            pass
+            pass
+            ...
+            raise NotImplementedError
+    ''')
+    found, skips = scan_tails(source)
+    assert found == []
+    assert skips == [
+        Skip("A.run", 3, "abstractmethod"),
+        Skip("one", 8, "one-liner"),
+        Skip("placeholders", 9, "trivial body"),
+    ]
+    _, skips = scan_tails(read_fixture("tails.py"))
+    assert skips == [
+        Skip("exactly_three", 10, "body too short"),
+        Skip("same_line", 26, "tail shares a line with the code before it"),
+        Skip("stubbed", 31, "trivial tail"),
+    ]
+
+
+def test_tail_k_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="k must be >= 1"):
+        scan_tails(MINICALC, k=0)
+
+
+def test_tail_variant_registered_as_documented(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The recipe from tail's docstring: the kind must equal the registry key, or the
+    # determinism check (which re-runs STRATEGIES[hole.kind]) fails.
+    monkeypatch.setitem(STRATEGIES, "tail_1", lambda s: scan_tails(s, k=1, kind="tail_1")[0])
+    found, violations = check_source(MINICALC, "tail_1")
+    assert len(found) == 2
+    assert violations == []
+
+
+# ---------------------------------------------------------------- A5: statement_span
+
+
+def function_code(source: str) -> tuple[list[ast.stmt], list[str]]:
+    """Body (without docstring) of the first function of a source, and the source's lines."""
+    node = ast.parse(source).body[0]
+    body = node.body[1:] if holes.is_docstring(node.body[0]) else node.body
+    return body, split_lines(source)
+
+
+THREE = "def f():\n    a = 1\n    b = 2\n    c = 3\n"
+
+
+def test_statement_span_registered() -> None:
+    assert STRATEGIES["statement_span"] is statement_span
+
+
+def test_valid_spans_basic() -> None:
+    # 3 statements: every run except the whole body (0, 2).
+    assert list(valid_spans(*function_code(THREE))) == [(0, 0), (0, 1), (1, 1), (1, 2), (2, 2)]
+
+
+def test_valid_spans_respect_boundaries_and_triviality() -> None:
+    # Line 2 holds two statements: no run may start or end between them.
+    swap = "def swap(pair):\n    a, b = pair; a, b = b, a\n    return a, b\n"
+    assert list(valid_spans(*function_code(swap))) == [(0, 1), (2, 2)]
+    # Only runs containing setup() are non-trivial.
+    stubbed = "def f():\n    setup()\n    pass\n    ...\n    raise NotImplementedError\n"
+    assert list(valid_spans(*function_code(stubbed))) == [(0, 0), (0, 1), (0, 2)]
+
+
+def test_span_choice() -> None:
+    assert span_choice(0, "f", "text", 1) == 0
+    picks = [span_choice(0, "f", "text", n) for n in range(1, 50)]
+    assert all(0 <= p < n for p, n in zip(picks, range(1, 50)))
+    assert picks == [span_choice(0, "f", "text", n) for n in range(1, 50)]  # same input, same pick
+    assert len({span_choice(seed, "f", "text", 1000) for seed in range(20)}) > 1  # the seed matters
+
+
+def test_statement_span_reaches_every_valid_span() -> None:
+    # Over many seeds, every legal span of THREE gets picked: none is excluded by the method.
+    picked = set()
+    for seed in range(200):
+        (hole,), _ = scan_statement_spans(THREE, seed=seed)
+        picked.add((hole.start, hole.end))
+    assert picked == {(2, 2), (2, 3), (3, 3), (3, 4), (4, 4)}  # the 5 runs, as line numbers
+
+
+def test_statement_span_is_deterministic_and_local() -> None:
+    first = scan_statement_spans(THREE + "def g():\n    x = 1\n    return x\n")[0][0]
+    again = scan_statement_spans(THREE + "def g():\n    x = 1\n    return x\n")[0][0]
+    edited = scan_statement_spans(THREE + "def g():\n    y = 2\n    return y\n")[0][0]
+    assert first == again
+    assert first == edited  # editing another function does not move f's span
+
+
+def test_statement_span_skips_with_reasons() -> None:
+    source = code('''
+        class A:
+            @abstractmethod
+            def run(self):
+                a = 1
+                return a
+        def one(): a = 1; return a
+        def placeholders():
+            pass
+            ...
+        def single():
+            return 1
+        def same_line():
+            a = 1; b = 2
+    ''')
+    found, skips = scan_statement_spans(source)
+    assert found == []
+    assert skips == [
+        Skip("A.run", 3, "abstractmethod"),
+        Skip("one", 6, "one-liner"),
+        Skip("placeholders", 7, "trivial body"),
+        Skip("single", 10, "body too short"),
+        Skip("same_line", 12, "no valid span"),  # the only run on statement boundaries is the whole body
+    ]
+
+
+def test_statement_span_variant_registered_as_documented(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(STRATEGIES, "statement_span_1",
+                        lambda s: scan_statement_spans(s, seed=1, kind="statement_span_1")[0])
+    found, violations = check_source(read_fixture("tails.py"), "statement_span_1")
+    assert len(found) == 6
+    assert violations == []
+
+
 # ---------------------------------------------------------------- A3: check_invariants
 
 
@@ -723,6 +965,14 @@ GOLDEN: dict[str, dict[str, list[Hole]]] = {
             fb(12, 13, "        ", "Client.get"),  # async with
             fb(16, 17, "        ", "Client.stream"),  # async for + yield
         ],
+        "blocks.py": [
+            fb(9, 15, "    ", "classify"),
+            fb(19, 23, "    ", "first_even"),
+            fb(27, 36, "    ", "read_all"),
+            fb(40, 43, "    ", "countdown"),
+            fb(47, 54, "    ", "outer"),  # starts at `def inner`, the first statement
+            fb(58, 62, "    ", "dispatch"),
+        ],  # the module-level `if __name__ == "__main__":` is not in a function
         "comment_after_docstring.py": [
             fb(4, 7, "    ", "scale"),  # the comment on line 3 stays in the prefix
             fb(12, 15, "    ", "total"),  # no docstring: the comment on line 11 stays too
@@ -742,6 +992,14 @@ GOLDEN: dict[str, dict[str, list[Hole]]] = {
         "semicolons.py": [fb(2, 3, "    ", "swap")],  # semi_doc skipped: code on the docstring line
         "skipped.py": [fb(30, 30, "    ", "real")],  # abstract, NotImplementedError, ..., overloads, pass
         "tabs.py": [fb(3, 7, "\t", "clamp"), fb(12, 12, "\t\t", "Box.size")],
+        "tails.py": [
+            fb(3, 7, "    ", "pipeline"),
+            fb(11, 13, "    ", "exactly_three"),
+            fb(17, 23, "    ", "with_blocks"),
+            fb(27, 28, "    ", "same_line"),
+            fb(32, 35, "    ", "stubbed"),  # setup() makes the body non-trivial
+            fb(40, 47, "        ", "Report.render"),
+        ],
     },
     # Same functions, but a hole now starts AT the docstring when there is one. Functions
     # without a docstring get exactly the same hole as above.
@@ -750,6 +1008,14 @@ GOLDEN: dict[str, dict[str, list[Hole]]] = {
             nd(5, 7, "    ", "fetch"),  # docstring on line 5
             nd(12, 13, "        ", "Client.get"),
             nd(16, 17, "        ", "Client.stream"),
+        ],
+        "blocks.py": [
+            nd(8, 15, "    ", "classify"),  # the only function of the file with a docstring
+            nd(19, 23, "    ", "first_even"),
+            nd(27, 36, "    ", "read_all"),
+            nd(40, 43, "    ", "countdown"),
+            nd(47, 54, "    ", "outer"),
+            nd(58, 62, "    ", "dispatch"),
         ],
         "comment_after_docstring.py": [
             nd(2, 7, "    ", "scale"),  # docstring + comment + code
@@ -773,6 +1039,113 @@ GOLDEN: dict[str, dict[str, list[Hole]]] = {
         ],
         "skipped.py": [nd(29, 30, "    ", "real")],  # parse(x): docstring + pass is still trivial
         "tabs.py": [nd(2, 7, "\t", "clamp"), nd(12, 12, "\t\t", "Box.size")],
+        "tails.py": [
+            nd(2, 7, "    ", "pipeline"),  # the only docstring in the file
+            nd(11, 13, "    ", "exactly_three"),
+            nd(17, 23, "    ", "with_blocks"),
+            nd(27, 28, "    ", "same_line"),
+            nd(32, 35, "    ", "stubbed"),
+            nd(40, 47, "        ", "Report.render"),
+        ],
+    },
+    # One hole per if/for/while/try/with statement inside a function, at any depth.
+    "block": {
+        "async_def.py": [
+            bl(12, 13, "        ", "Client.get"),  # async with
+            bl(16, 17, "        ", "Client.stream"),  # async for
+        ],
+        "blocks.py": [
+            bl(9, 14, "    ", "classify"),  # the whole if/elif/else chain; no hole at the elif (11)
+            bl(19, 23, "    ", "first_even"),  # for ... else
+            bl(20, 21, "        ", "first_even"),  # the if inside the for: overlaps on purpose
+            bl(28, 35, "    ", "read_all"),
+            bl(29, 35, "        ", "read_all"),  # try / except / finally
+            bl(30, 31, "            ", "read_all"),  # with, two context managers
+            bl(40, 41, "    ", "countdown"),  # while
+            bl(42, 42, "    ", "countdown"),  # one-line if: a 1-line hole (the length filter drops it later)
+            bl(48, 49, "        ", "outer"),  # in the nested function inner: belongs to outer
+            bl(50, 53, "    ", "outer"),  # try / except*
+            bl(60, 61, "            ", "dispatch"),  # inside a match case (match itself is not a block)
+        ],  # no hole for the module-level `if __name__ == "__main__":` (line 3)
+        "comment_after_docstring.py": [bl(5, 6, "    ", "scale"), bl(13, 14, "    ", "total")],
+        "crlf.py": [],
+        "decorated_first_statement.py": [],
+        "decorated_multiline_signature.py": [],
+        "formfeed.py": [],
+        "multiline_string.py": [],
+        "nested.py": [],
+        "no_final_newline.py": [],
+        "one_liners.py": [],
+        "semicolons.py": [],
+        "skipped.py": [],
+        "tabs.py": [bl(3, 4, "\t", "clamp"), bl(5, 6, "\t", "clamp")],
+        "tails.py": [
+            bl(18, 19, "    ", "with_blocks"),
+            bl(20, 21, "    ", "with_blocks"),
+            bl(41, 42, "        ", "Report.render"),
+        ],
+    },
+    # The last 3 statements of bodies with MORE than 3 statements (docstring not counted).
+    # Every other fixture only has short functions, hence all the empty lists.
+    "tail": {
+        "async_def.py": [],
+        "blocks.py": [],  # read_all, countdown and outer have exactly 3 statements: too short
+        "comment_after_docstring.py": [],  # scale and total: exactly 3 statements
+        "crlf.py": [],
+        "decorated_first_statement.py": [],
+        "decorated_multiline_signature.py": [],
+        "formfeed.py": [],
+        "multiline_string.py": [],
+        "nested.py": [],
+        "no_final_newline.py": [],
+        "one_liners.py": [],
+        "semicolons.py": [],  # swap: 3 statements (2 of them on line 2)
+        "skipped.py": [],
+        "tabs.py": [],
+        "tails.py": [
+            tl(5, 7, "    ", "pipeline"),  # 5 statements: the last 3
+            # exactly_three: body too short; same_line: the tail would start at `z = y`, mid-line;
+            # stubbed: the last 3 are pass / ... / raise NotImplementedError (trivial tail)
+            tl(20, 23, "    ", "with_blocks"),  # starts at the `if` block
+            tl(43, 47, "        ", "Report.render"),  # starts at the decorator of footer
+        ],
+    },
+    # NOT written by hand: the span is picked by a hash, which can't be computed by hand. These
+    # were recorded from scan_statement_spans (seed 0) and each one was checked by hand to be a
+    # legal span: inside its function, on statement boundaries, not the whole body, not only
+    # placeholders. They pin the choice, so any change in the hashing or ordering shows up here.
+    "statement_span": {
+        "async_def.py": [sp(6, 6, "    ", "fetch")],  # Client.get, Client.stream: 1 statement
+        "blocks.py": [
+            sp(15, 15, "    ", "classify"),
+            sp(28, 36, "    ", "read_all"),  # the for loop + return (2 of 3 statements)
+            sp(40, 42, "    ", "countdown"),
+            sp(54, 54, "    ", "outer"),
+            sp(62, 62, "    ", "dispatch"),
+        ],  # first_even: 1 statement (the for loop), body too short
+        "comment_after_docstring.py": [sp(5, 6, "    ", "scale"), sp(15, 15, "    ", "total")],
+        "crlf.py": [sp(9, 9, "        ", "Counter.add")],
+        "decorated_first_statement.py": [sp(6, 9, "    ", "make_logger")],  # starts at @functools.wraps
+        "decorated_multiline_signature.py": [sp(15, 15, "    ", "combine")],
+        "formfeed.py": [],
+        "multiline_string.py": [sp(3, 7, "    ", "render")],  # the whole multi-line assignment
+        "nested.py": [sp(12, 16, "        ", "Outer.method"), sp(20, 22, "    ", "factory")],
+        "no_final_newline.py": [],
+        "one_liners.py": [],
+        "semicolons.py": [
+            sp(3, 3, "    ", "swap"),  # the 2 statements of line 2 can only go together: L2 or L3
+            sp(8, 8, "    ", "semi_doc"),  # `x = 1` shares the docstring line, so only `return x`
+        ],
+        "skipped.py": [],
+        "tabs.py": [sp(3, 6, "\t", "clamp")],
+        "tails.py": [
+            sp(7, 7, "    ", "pipeline"),
+            sp(13, 13, "    ", "exactly_three"),
+            sp(18, 23, "    ", "with_blocks"),
+            sp(27, 27, "    ", "same_line"),  # the 4 statements of line 27 together
+            sp(32, 32, "    ", "stubbed"),  # every legal span must contain setup()
+            sp(40, 42, "        ", "Report.render"),
+        ],
     },
 }
 
@@ -791,6 +1164,22 @@ def test_golden_holes_pass_invariants(strategy: str, fixture: str) -> None:
     result = check_source(read_fixture(fixture), strategy)
     assert result is not None, "fixtures must parse"
     assert result[1] == []
+
+
+@pytest.mark.parametrize(("strategy", "fixture"), STRATEGY_FIXTURE_PAIRS)
+def test_scan_matches_strategies(strategy: str, fixture: str) -> None:
+    # holes.scan (used by extract.py for its skip reasons) must give exactly the strategy's holes.
+    source = read_fixture(fixture)
+    found, skips = holes.scan(source, strategy)
+    assert found == STRATEGIES[strategy](source)
+    assert all(isinstance(s, Skip) for s in skips)
+    if strategy not in holes.SCANNERS:
+        assert skips == []  # e.g. block: no scan_* function, so no skip reasons
+
+
+def test_scan_unknown_strategy() -> None:
+    with pytest.raises(KeyError):
+        holes.scan(MINICALC, "nope")
 
 
 def test_golden_has_no_stale_entries() -> None:

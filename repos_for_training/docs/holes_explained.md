@@ -1,10 +1,9 @@
 # holes.py explained
 
-> Status: covers steps **A1** (types, `split_lines`, `split`), **A2** (AST helpers and the
-> `function_body` strategy), **A3** (`check_invariants`) and **A4** (`decode_source`, `parse`,
-> `check_source`, golden fixtures, stdlib corpus test). **A5** in progress: `function_body_no_doc`
-> done; `block`, `tail`, `statement_span` next. The end-to-end worked example and the quiz are
-> added as the next steps are built.
+> Status: **Part A complete**: steps **A1** (types, `split_lines`, `split`), **A2** (AST helpers
+> and the `function_body` strategy), **A3** (`check_invariants`), **A4** (`decode_source`,
+> `parse`, `check_source`, golden fixtures, stdlib corpus test) and **A5** (`function_body_no_doc`,
+> `block`, `tail`, `statement_span`).
 
 ## 1. Overview
 
@@ -14,17 +13,23 @@ so it can be checked on thousands of files without risk. For scale: on the Pytho
 library (1,798 parseable files), `function_body` finds 50,114 holes and skips 1,117 functions
 (725 trivial bodies, 243 one-liners, 149 abstract methods). `function_body_no_doc` finds the same
 50,114 (the only function it accepts and `function_body` skips, `"Doc."; code` on one line, never
-occurs there). `check_invariants` finds 0 violations in all of them (the corpus test,
-`pytest -m corpus`, about 3 minutes per strategy on 16 cores).
+occurs there). `block` finds 57,413 (more than one per function, since nested blocks overlap).
+`tail` finds 20,800 (most functions have 3 statements or fewer, which is "body too short").
+`statement_span` finds 36,380 (one per function with at least 2 statements).
+`check_invariants` finds 0 violations in all of them (the corpus test, `pytest -m corpus`, about
+2-3 minutes per strategy on 16 cores, 11 minutes for all five).
 
 **How it is tested** (`tests/test_holes.py`):
 
 - unit tests per function (the "Tests:" line of each function below);
-- **golden tests**: `tests/fixtures/*.py` are 13 small tricky files (CRLF, tabs, form feed, no
+- **golden tests**: `tests/fixtures/*.py` are 15 small tricky files (CRLF, tabs, form feed, no
   final newline, comments, decorators, one-liners, semicolons, nesting, async, skipped
-  functions). Their expected holes are written by hand in `GOLDEN`, for every registered
-  strategy: a new strategy fails `test_golden_holes` until its expected holes are written. Every
-  hole must also pass `check_source` (`test_golden_holes_pass_invariants`);
+  functions, every kind of compound statement in `blocks.py`, and long-enough bodies for `tail`
+  in `tails.py`). Their expected holes are in `GOLDEN`, for every registered strategy: a new
+  strategy fails `test_golden_holes` until its expected holes are written. They are written by
+  hand, except for `statement_span`, whose choice comes from a hash: its holes were recorded from
+  the code and each was checked by hand to be a legal span. Every hole must also pass
+  `check_source` (`test_golden_holes_pass_invariants`);
 - **corpus test** (`-m corpus`, excluded from the normal run): every strategy on every `.py`
   file of the standard library, zero violations allowed.
 
@@ -158,16 +163,22 @@ can never forget a field that is added later.
 |---|---|---|
 | `qualname` | `str` | dotted name of the function, e.g. `"Base.run"` |
 | `line` | `int` | line of its `def` keyword (for a decorated function, NOT the decorator line) |
-| `reason` | `str` | one of `"abstractmethod"`, `"one-liner"`, `"trivial body"`, `"statement on the docstring line"` |
+| `reason` | `str` | a short fixed text, listed per strategy below |
+
+Reasons: `"abstractmethod"`, `"one-liner"`, `"trivial body"` (every strategy with a `scan_*`
+function); `"statement on the docstring line"` (`function_body` only); `"body too short"`
+(`tail` and `statement_span`); `"trivial tail"`, `"tail shares a line with the code before it"`
+(`tail` only); `"no valid span"` (`statement_span` only). `block` has no skips.
 
 **Example:** `Skip(qualname='todo', line=4, reason='trivial body')` (see `scan_function_bodies`).
 
 **Why:** without it, a function that "should" have a hole but doesn't is a mystery. With it,
 `extract.py` can write every skip to `data/debug/` and the tests can check the reason, not just
-the absence of a hole. Building tasks never needs it, which is why `function_body` (the
-strategy) drops it and only `scan_function_bodies` returns it.
+the absence of a hole. Building tasks never needs it, which is why the strategies (`function_body`,
+`tail`, ...) drop it and only the `scan_*` functions return it.
 
-**Tests:** `test_function_body_skips_with_reasons`.
+**Tests:** `test_function_body_skips_with_reasons`, `test_function_body_no_doc_skips_with_reasons`,
+`test_tail_skips_with_reasons`.
 
 ### `Strategy` (type alias) and `STRATEGIES` (registry)
 
@@ -529,6 +540,48 @@ alias points to without running the code, and the two spellings cover normal usa
 
 **Tests:** `test_function_body_skips_with_reasons` (`Base.run`, `Base.stop`).
 
+#### `is_elif`
+
+**Purpose:** tell whether an `If` node is really the `elif` clause of an enclosing `if`.
+
+**Signature:** `is_elif(stmt: ast.stmt, lines: list[str]) -> bool`
+
+**Example:**
+
+```python
+>>> src = ("def f(x):\n    if x == 1:\n        a = 1\n    elif x == 2:\n        a = 2\n"
+...        "    else:\n        a = 3\n    return a\n")
+>>> info = SourceInfo(src)
+>>> top_if = info.tree.body[0].body[0]
+>>> elif_node = top_if.orelse[0]
+>>> elif_node.lineno, elif_node.col_offset, is_elif(elif_node, info.lines), is_elif(top_if, info.lines)
+(4, 4, True, False)
+```
+
+**Logic:** `isinstance(stmt, ast.If)` and the regex `_ELIF` (`[ \t\f]*elif\b`) matches the
+statement's line: indentation, then the keyword `elif` as a whole word (`\b`, so a variable
+named `elif_count` does not match).
+
+**Why:** `ast` has no `Elif` node. `if a: ... elif b: ... else: ...` is stored as an `If`
+whose `orelse` holds a second `If`, positioned at the `elif` keyword. That inner `If` looks
+like an ordinary statement that starts its line, but it is a clause of its parent: replacing
+it with `pass` gives
+
+```python
+    if x == 1:
+        a = 1
+    pass          # the elif branch became a separate statement after the if
+    return a
+```
+
+which parses but is a different program. Nothing in the tree tells an `elif` from an `if`
+nested in an `else:` block (both are an `If` alone in `orelse`), so the source text decides.
+Checked before writing it: `lineno` 4 and `col_offset` 4, i.e. exactly where `elif` starts.
+
+**Tests:** `test_is_elif` (an elif, a top-level if, an `if` nested in `else:`, a name starting
+with `elif`), `test_invariant_boundary_rejects_a_hole_starting_at_elif`,
+`test_block_elif_chain_is_one_hole`.
+
 #### `iter_functions`
 
 **Purpose:** yield the functions defined directly in a body, and the methods of its classes.
@@ -732,6 +785,354 @@ For the `minicalc` file, the prefix of `mean` is just `"def mean(xs):\n"`.
 `test_function_body_no_doc_skips_with_reasons`, plus the golden tests (`GOLDEN["function_body_no_doc"]`)
 and the corpus test.
 
+### Strategy `block`
+
+#### `_BLOCK_NODES` (module constant)
+
+```python
+_BLOCK_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.With, ast.AsyncWith)
+```
+
+The compound statements a `block` hole may cover: the spec's if/for/while/try/with, plus their
+`async` forms and `TryStar` (`try ... except*`, Python 3.11+). `match` is left out on purpose
+(not in the spec); blocks *inside* a `match` case are still found.
+
+#### `block`
+
+**Purpose:** strategy `"block"`: one hole per if/for/while/try/with statement inside a function.
+
+**Signature:** `block(source: str) -> list[Hole]`, holes of kind `"block"` in file order;
+raises `SyntaxError` if the source does not parse.
+
+**Example:**
+
+```python
+>>> block(minicalc_src)
+[Hole(start=3, end=4, indent='    ', kind='block', qualname='mean')]   # the `if not xs:` of mean
+```
+
+`log_call` has no compound statement, so no hole.
+
+**Logic:**
+
+1. `tree = parse(source)`, `lines = split_lines(source)`.
+2. For each `(function, qualname)` from `iter_functions(tree.body)`, visit every node below the
+   function with `ast.walk(function)`.
+3. Keep the nodes that are instances of `_BLOCK_NODES` and not `is_elif(node, lines)`.
+4. Hole = the whole statement: `start = first_line(node)`, `end = node.end_lineno`,
+   `indent = leading_whitespace(lines[start - 1])`, `qualname` of the function.
+5. Return `sorted(holes)` (`ast.walk` is breadth-first, sorting restores file order).
+
+**Design choices (defaults, each easy to change):**
+
+- **Every block, at any depth.** A `for` containing an `if` gives two overlapping holes
+  (`blocks.py`: lines 19-23 and 20-21). The alternative, outermost blocks only, avoids
+  overlapping tasks but loses the small inner blocks whenever the outer one is too long for the
+  3-40 line filter (B2). The later steps (length filter, coverage, the 50-tasks-per-repo cap)
+  choose among the candidates anyway.
+- **The whole statement**, including its `else`, `elif`, `except` and `finally` parts: these
+  parts can't stand alone (`else:` is not a statement), so a hole either covers all of them or
+  none.
+- **Never an `elif` alone**: see `is_elif`. The whole `if/elif/else` chain is one hole, starting
+  at the `if`.
+- **Only inside functions** (spec): a module-level `if __name__ == "__main__":` or a loop
+  directly in a class body is not a hole; module-level code is rarely covered by tests anyway.
+- **Blocks in nested functions belong to the enclosing function:** the same rule as
+  `iter_functions`, which treats a nested function as part of its parent. Their qualname is the
+  parent's (`blocks.py`: the `for` in `inner` is a hole of `outer`); the `@L<start>` of the task
+  id still pinpoints the line.
+- **No skip reasons:** a compound statement always starts its own line and always does
+  something, so the only exclusion is `elif`, and no `Skip` list is needed.
+
+**Edge cases:** a one-line `if n: n = 0` gives a 1-line hole (kept here, dropped later by the
+length filter); `with a, b:` (several context managers) is one statement; a block inside a
+`match` case is found even though `match` itself is not a block.
+
+**Tests:** `test_block_registered`, `test_block_minicalc`, `test_block_elif_chain_is_one_hole`,
+`test_block_ignores_module_level_and_class_level_code`, the golden tests (`GOLDEN["block"]`,
+mainly `blocks.py`: 11 holes) and the corpus test.
+
+### Strategy `tail`
+
+#### `TAIL_K` (module constant)
+
+`TAIL_K = 3`: the number of statements in a hole of the registered `"tail"` strategy.
+
+#### `scan_tails`
+
+**Purpose:** find tail holes (the last `k` statements of each function body) and the skipped
+functions with reasons.
+
+**Signature:** `scan_tails(source: str, k: int = TAIL_K, kind: str = "tail") -> tuple[list[Hole], list[Skip]]`
+
+- `source`: full text of a Python file.
+- `k`: statements in the hole, at least 1.
+- `kind`: the name stored in the holes. It must be the key the strategy is registered under,
+  because invariant (6) re-runs `STRATEGIES[hole.kind]`.
+- returns holes and skips, in file order.
+- raises `ValueError` if `k < 1`, `SyntaxError` if the source does not parse.
+
+**Example** (`pipeline` from `tests/fixtures/tails.py`, 5 statements after the docstring):
+
+```python
+>>> src = ('def pipeline(data):\n'
+...        '    """Clean, sort and summarise data."""\n'
+...        '    cleaned = [d for d in data if d]\n'
+...        '    cleaned.sort()\n'
+...        '    total = sum(cleaned)\n'
+...        '    count = len(cleaned)\n'
+...        '    return total / count\n')
+>>> scan_tails(src)
+([Hole(start=5, end=7, indent='    ', kind='tail', qualname='pipeline')], [])
+>>> prefix, target, suffix = split(src, scan_tails(src)[0][0])
+>>> target
+'    total = sum(cleaned)\n    count = len(cleaned)\n    return total / count\n'
+>>> scan_tails(src, k=5, kind="tail_5")
+([], [Skip(qualname='pipeline', line=1, reason='body too short')])
+```
+
+The model sees the docstring and the first two statements (clean, sort) and must finish the
+function. With `k=5` the tail would be the whole body, so the function is skipped.
+
+**Logic:** for each `(node, qualname)` from `iter_functions(tree.body)`:
+
+1. `code` = the body without its docstring; `tail_stmts = code[-k:]`.
+2. The first matching reason wins:
+   - an `abstractmethod` decorator -> `"abstractmethod"`;
+   - the body is on the `def` line -> `"one-liner"`;
+   - every statement of `code` is trivial -> `"trivial body"`;
+   - `len(code) <= k` -> `"body too short"`;
+   - every statement of `tail_stmts` is trivial -> `"trivial tail"`;
+   - the first tail statement doesn't start its line, or the statement before it ends on that
+     line -> `"tail shares a line with the code before it"`.
+3. Otherwise, hole from `first_line(tail_stmts[0])` (decorators included) to `node.end_lineno`.
+
+**Why:**
+
+- **The task:** "finish this function". It is the closest strategy to how code models are used
+  in an editor (complete the rest), and it gives the model the most context from the same
+  function.
+- **More than `k` statements required:** with `k` or fewer, the tail is the whole body: the same
+  hole as `function_body`, which would duplicate tasks under another name. Requiring at least one
+  visible statement keeps the strategy distinct.
+- **Top-level statements of the body:** "statement" means a direct child of the function body,
+  so a trailing `for` loop counts as one statement however long it is (`with_blocks` in
+  `tails.py`: the tail starts at the `if` block). Counting lines instead would cut through
+  blocks.
+- **The two last checks mirror the invariants:** "trivial tail" is invariant (5) and "shares a
+  line" is invariant (4) applied in advance (the same two tests as `statement_run`), so the
+  strategy never proposes a hole the checker would reject.
+- **`k` and `kind` as parameters:** the spec makes `k` a parameter, but a strategy must be a
+  function of the source only. So the registry holds `tail` (`k = 3`), and another value is one
+  line: `STRATEGIES["tail_1"] = lambda s: scan_tails(s, k=1, kind="tail_1")[0]`. A lambda is fine
+  there even with worker processes: workers import `holes` and look the strategy up by name, the
+  function itself is never pickled.
+
+**Edge cases:** a tail starting at a decorated inner function starts at its decorator
+(`Report.render`); a docstring is never in the tail (the body must have more than `k` other
+statements); `k = 1` gives the last statement alone.
+
+**Tests:** `test_tail_minicalc_bodies_are_too_short`, `test_tail_other_k` (`k` = 2 and 1),
+`test_tail_skips_with_reasons` (all six reasons), `test_tail_k_must_be_positive`,
+`test_tail_variant_registered_as_documented`, the golden tests (`GOLDEN["tail"]`, `tails.py`) and
+the corpus test.
+
+#### `tail`
+
+**Purpose:** strategy `"tail"`: the last `TAIL_K` (3) statements of each function body.
+
+**Signature:** `tail(source: str) -> list[Hole]`, raises `SyntaxError` if the source does not
+parse.
+
+**Logic:** `return scan_tails(source)[0]`, registered as `STRATEGIES["tail"]`.
+
+**Tests:** `test_tail_registered`, plus everything listed for `scan_tails`.
+
+### Strategy `statement_span`
+
+The hole is one run of consecutive top-level statements of a function body, chosen
+"randomly" but deterministically. It is the least structured strategy: the gap can start and end
+anywhere on statement boundaries, so the model must fit code between a given beginning and a
+given end, using both.
+
+#### `STATEMENT_SPAN_SEED` (module constant)
+
+`STATEMENT_SPAN_SEED = 0`: the seed of the registered `"statement_span"` strategy.
+
+#### `valid_spans`
+
+**Purpose:** yield every run `code[i..j]` a `statement_span` hole may cover, in a fixed order.
+
+**Signature:** `valid_spans(code: list[ast.stmt], lines: list[str]) -> Iterator[tuple[int, int]]`
+
+- `code`: a function body without its docstring; `lines`: `split_lines` of the source.
+- yields `(i, j)`, the indexes of the first and last statement, ordered by `i` then `j`.
+
+**Example:**
+
+```python
+# def f():                 code[0] = `a = 1`, code[1] = `b = 2`, code[2] = `c = 3`
+#     a = 1
+#     b = 2
+#     c = 3
+>>> list(valid_spans(code, lines))
+[(0, 0), (0, 1), (1, 1), (1, 2), (2, 2)]           # every run except (0, 2), the whole body
+
+# def swap(pair):
+#     a, b = pair; a, b = b, a                       code[0] and code[1] share line 2
+#     return a, b
+>>> list(valid_spans(code, lines))
+[(0, 1), (2, 2)]                                     # line 2 can't be cut between its statements
+```
+
+**Logic:**
+
+1. `starts_ok[i]`: statement `i` starts its line and the previous one ends on an earlier line.
+2. `ends_ok[j]`: the next statement starts on a later line than statement `j` ends (or `j` is
+   the last).
+3. `nontrivial_before[k]`: how many non-trivial statements are among `code[0..k-1]`
+   (`itertools.accumulate`, a running sum). A run `i..j` has
+   `nontrivial_before[j + 1] - nontrivial_before[i]` of them, an O(1) test instead of a loop.
+4. For each valid start `i` and each `j >= i`: stop when the run would be the whole body; yield
+   `(i, j)` when `ends_ok[j]` and the run has a non-trivial statement.
+
+**Why:** these are invariants (4) and (5) applied in advance (`starts_ok`/`ends_ok` are the
+tests of `statement_run`), so every span the strategy can pick passes `check_invariants`. The
+whole body is excluded because it would be `function_body`'s hole under another name.
+
+**Tests:** `test_valid_spans_basic`, `test_valid_spans_respect_boundaries_and_triviality`.
+
+#### `span_choice`
+
+**Purpose:** pick a number in `[0, n_choices)` deterministically from a hash.
+
+**Signature:** `span_choice(seed: int, qualname: str, function_text: str, n_choices: int) -> int`
+
+**Example:** `span_choice(0, "f", "text", 1) == 0` (one choice, one answer); for a given set of
+arguments the result never changes, on any machine and any Python version.
+
+**Logic:**
+
+1. `key = f"{seed}\0{qualname}\0{function_text}"`, encoded to bytes. `"\0"` separates the
+   fields, so `("ab", "c")` and `("a", "bc")` give different keys.
+2. `digest = int.from_bytes(hashlib.sha256(key).digest(), "big")`: the 32-byte hash read as one
+   256-bit integer.
+3. `return digest % n_choices`.
+
+**Why:**
+
+- **Not `random.Random(seed).randrange(n)`:** the `random` documentation only guarantees that
+  `random()` repeats across Python versions, not `randrange` or `choice`. The repo envs run 3.12
+  while the project env may run another version, so the same seed could pick different spans.
+  sha256 is a fixed standard: same bytes in, same number out, forever.
+- **Not `hash()`:** Python randomises the hash of strings at every run (`PYTHONHASHSEED`), on
+  purpose, against denial-of-service attacks on dicts.
+- **The function's own text, not the whole file:** equally deterministic, and editing another
+  function of the file does not move this function's span
+  (`test_statement_span_is_deterministic_and_local`).
+- **Modulo bias:** `digest % n` favours small results by at most `n / 2**256`, which is nothing.
+
+**Tests:** `test_span_choice`, `test_statement_span_reaches_every_valid_span`.
+
+#### `scan_statement_spans`
+
+**Purpose:** find one `statement_span` hole per function, and the skipped functions.
+
+**Signature:**
+`scan_statement_spans(source: str, seed: int = STATEMENT_SPAN_SEED, kind: str = "statement_span") -> tuple[list[Hole], list[Skip]]`
+
+- `seed`: another seed picks another (equally legal) span; `kind`: must match the registry key,
+  as for `scan_tails`.
+- returns holes and skips in file order; raises `SyntaxError` if the source does not parse.
+
+**Example** (the `minicalc` file of the worked example below):
+
+```python
+>>> scan_statement_spans(minicalc_src)
+([Hole(start=5, end=5, indent='    ', kind='statement_span', qualname='mean'),
+  Hole(start=10, end=10, indent='    ', kind='statement_span', qualname='log_call')], [])
+```
+
+`mean` had 2 legal spans (the `if` block, or `return`); `log_call` had 5.
+
+**Logic:** for each `(node, qualname)` from `iter_functions(tree.body)`:
+
+1. `code` = the body without its docstring.
+2. The first matching reason wins: `"abstractmethod"`, `"one-liner"`, `"trivial body"`,
+   `"body too short"` (fewer than 2 statements: every run would be the whole body), then
+   `n_spans = sum(1 for _ in valid_spans(code, lines))` and `"no valid span"` if it is 0 (e.g.
+   `a = 1; b = 2` alone on one line: the only run on statement boundaries is the whole body).
+3. `index = span_choice(seed, qualname, function_text, n_spans)`, then walk `valid_spans` again
+   to the `index`-th run with `itertools.islice`.
+4. Hole from `first_line(code[i])` to `code[j].end_lineno`.
+
+**Why:**
+
+- **Every legal span equally likely:** counting the runs and picking an index treats them all
+  the same. Short runs are more numerous than long ones, so most spans are short; the length
+  filter (B2, 3-40 lines) then keeps the useful ones.
+- **Count, then walk again, instead of building a list:** a function with `n` statements has
+  about `n^2 / 2` runs. A few stdlib functions have hundreds of statements, so a list of all runs
+  could hold hundreds of thousands of tuples. Two passes over a generator use constant memory.
+- **One span per function:** the default agreed for A5. More spans per function would give
+  overlapping tasks from the same code.
+- **Spans may start at the first statement or end at the last one**, as long as they are not
+  both (the whole body).
+
+**Edge cases:** a span may start at a decorated inner function (starts at the decorator); may
+cover several statements sharing a line (`same_line` in `tails.py`); `semi_doc` in
+`semicolons.py` gets a span although `function_body` skips it (the span need not start at the
+first statement).
+
+**Tests:** `test_statement_span_reaches_every_valid_span` (over 200 seeds, all 5 runs of a
+3-statement body get picked), `test_statement_span_is_deterministic_and_local`,
+`test_statement_span_skips_with_reasons` (all five reasons),
+`test_statement_span_variant_registered_as_documented` (seed 1), the golden tests
+(`GOLDEN["statement_span"]`, recorded and hand-checked) and the corpus test.
+
+#### `statement_span`
+
+**Purpose:** strategy `"statement_span"`: one seeded run of consecutive statements per function.
+
+**Signature:** `statement_span(source: str) -> list[Hole]`, raises `SyntaxError` if the source
+does not parse.
+
+**Logic:** `return scan_statement_spans(source)[0]`, registered as
+`STRATEGIES["statement_span"]`. Another seed is one line:
+`STRATEGIES["statement_span_1"] = lambda s: scan_statement_spans(s, seed=1, kind="statement_span_1")[0]`.
+
+**Tests:** `test_statement_span_registered`, plus everything listed for `scan_statement_spans`.
+
+### `SCANNERS` (registry) and `scan`
+
+**Purpose:** run a strategy by name and also get the functions it skipped, with their reasons.
+
+**Signature:** `scan(source: str, kind: str) -> tuple[list[Hole], list[Skip]]`; raises
+`KeyError` for an unknown strategy and `SyntaxError` if the source does not parse.
+
+```python
+SCANNERS = {
+    "function_body": scan_function_bodies,
+    "function_body_no_doc": lambda s: scan_function_bodies(s, include_docstring=True),
+    "tail": scan_tails,
+    "statement_span": scan_statement_spans,
+}
+```
+
+**Example:** `scan(minicalc_src, "tail")` returns
+`([], [Skip('mean', 1, 'body too short'), Skip('log_call', 6, 'body too short')])`;
+`scan(minicalc_src, "block")` returns the `block` holes and `[]` (block has no skips).
+
+**Logic:** if `kind` has a scanner, call it; otherwise return `STRATEGIES[kind](source), []`.
+
+**Why:** `STRATEGIES` must keep the simple signature `str -> list[Hole]` (the tests and the
+invariants depend on it), but `extract.py` (B2) wants to write *why* functions were left out to
+`data/debug/`. A second registry for the optional extra information keeps both. The fallback
+means a new strategy works in `extract.py` immediately, just without skip reasons.
+
+**Tests:** `test_scan_matches_strategies` (on every strategy x fixture, `scan(...)[0]` equals
+`STRATEGIES[...](...)`, so the two registries can't drift apart), `test_scan_unknown_strategy`.
+
 ### Invariants
 
 A strategy *proposes* holes; `check_invariants` *proves* each one is safe before it becomes a
@@ -855,18 +1256,21 @@ result with and without a shared `SourceInfo`).
 None                                  # line 4 is inside the `if`, line 5 is outside it
 ```
 
-**Logic:** for each `(block, i)` in `info.starts[hole.start]`:
+**Logic:** for each `(stmts, i)` in `info.starts[hole.start]` (`stmts` is one block's statement
+list, `i` the index of a statement starting on the hole's first line):
 
 1. If the previous statement of the block ends on or after `hole.start`
-   (`block[i - 1].end_lineno >= hole.start`), skip: it shares the first line (`a = 1; b = 2`
+   (`stmts[i - 1].end_lineno >= hole.start`), skip: it shares the first line (`a = 1; b = 2`
    with `i` at `b`), so the hole would cut it.
-2. If `not starts_its_line(block[i], lines)`, skip: code precedes it on the line
+2. If `not starts_its_line(stmts[i], lines)`, skip: code precedes it on the line
    (`if x: y = 1` with `i` at `y = 1`).
-3. Walk `j` from `i` forward:
-   - if `block[j].end_lineno > hole.end`, stop: statement `j` runs past the hole;
-   - if `block[j].end_lineno == hole.end` and the next statement starts after `hole.end` (or
-     there is none), return `block[i : j + 1]`.
-4. If no candidate worked, return `None`.
+3. If `is_elif(stmts[i], lines)`, skip: an `elif` clause is part of its `if` statement (see
+   `is_elif`).
+4. Walk `j` from `i` forward:
+   - if `stmts[j].end_lineno > hole.end`, stop: statement `j` runs past the hole;
+   - if `stmts[j].end_lineno == hole.end` and the next statement starts after `hole.end` (or
+     there is none), return `stmts[i : j + 1]`.
+5. If no candidate worked, return `None`.
 
 **Why:** this is invariant (4) made precise. "Starts and ends on statement boundaries" means
 the hole is exactly a sequence of sibling statements, nothing more, nothing less: no statement
@@ -874,9 +1278,14 @@ half inside, no statement shared with a line outside, no leading comment line (t
 on a statement), and all from the same block (a hole covering the end of an `if` body and the
 next statement after the `if` is two half-blocks, and `pass` would replace them with one).
 
+Step 3 was added in A5, while designing `block`: a hole from an `elif` to the end of its `if`
+passed steps 1, 2 and 4 (to `ast`, the `elif` is a statement that starts its line), the stub
+parsed, and only `determinism` complained, because no strategy produced it yet. The stubbed file
+was a different program. A strategy producing such holes would have passed every check.
+
 **Tests:** `test_statement_run_covers_whole_statements`, `test_statement_run_semicolons`,
 `test_invariant_boundary_only` (starts on a comment; spans two blocks),
-`test_invariant_boundary_cuts_a_statement`.
+`test_invariant_boundary_cuts_a_statement`, `test_invariant_boundary_rejects_a_hole_starting_at_elif`.
 
 #### `check_invariants`
 
@@ -1009,10 +1418,121 @@ test.
 
 ## 3. Worked example (toy repo `minicalc`)
 
-*To be written when Part B gives the coverage, `T_f` and exit codes. The holes and checks for
-`minicalc/stats.py` are already fixed by the tests: `mean` -> lines 3-5, `log_call` -> lines
-8-10, both with `check_invariants(...) == []`.*
+This traces what `holes.py` does with `minicalc/stats.py`. What happens next (coverage, `T_f`,
+running the tests, and why `log_call` ends up REJECTED) is `extract.py`'s job and is traced in
+`docs/extract_explained.md`.
+
+**Input** (`decode_source(path.read_bytes())` gives this text and `"utf-8"`):
+
+```
+ 1 def mean(xs):
+ 2     """Return the arithmetic mean of a non-empty list."""
+ 3     if not xs:
+ 4         raise ValueError("empty list")
+ 5     return sum(xs) / len(xs)
+ 6 def log_call(name, level="info"):
+ 7     """Log a call and return the message."""
+ 8     msg = f"[{level}] called {name}"
+ 9     print(msg)
+10     return msg
+```
+
+**Step 1, `split_lines`:** 10 lines, each ending with `"\n"`.
+
+**Step 2, `iter_functions`:** `(mean, "mean")` and `(log_call, "log_call")`: two module-level
+functions, no class, so the qualnames are the plain names.
+
+**Step 3, the strategies** (holes as `(start, end, qualname)`, all with `indent = "    "`):
+
+| strategy | `mean` | `log_call` | why |
+|---|---|---|---|
+| `function_body` | (3, 5) | (8, 10) | body after the docstring |
+| `function_body_no_doc` | (2, 5) | (7, 10) | body including the docstring |
+| `block` | (3, 4) | - | the `if not xs:` statement; `log_call` has no compound statement |
+| `tail` | - | - | both skipped, `"body too short"`: 2 and 3 statements, not more than 3 |
+| `statement_span` | (5, 5) | (10, 10) | `mean`: 1 of its 2 legal spans; `log_call`: 1 of its 5 |
+
+For `statement_span`, `valid_spans` gives `[(0, 0), (1, 1)]` for `mean` (the `if`, or the
+`return`) and `[(0, 0), (0, 1), (1, 1), (1, 2), (2, 2)]` for `log_call`; `span_choice` picked
+index 1 and index 4, i.e. the `return` line of each.
+
+**Step 4, `split`** on the `function_body` hole of `mean`, `Hole(3, 5, "    ", "function_body", "mean")`:
+
+```python
+prefix = 'def mean(xs):\n    """Return the arithmetic mean of a non-empty list."""\n'
+target = '    if not xs:\n        raise ValueError("empty list")\n    return sum(xs) / len(xs)\n'
+suffix = 'def log_call(name, level="info"):\n    """Log a call and return the message."""\n' \
+         '    msg = f"[{level}] called {name}"\n    print(msg)\n    return msg\n'
+```
+
+The model would see `prefix` and `suffix` and must write `target`. The docstring, its spec, is the
+last line of the prefix.
+
+**Step 5, `check_invariants`** on that hole (`info = SourceInfo(source)`, shared with the
+`log_call` hole):
+
+| check | result |
+|---|---|
+| (1) round_trip | `prefix + target + suffix == source` |
+| (2) parse | `info.tree` exists |
+| (3) stub_parse | the stubbed file below parses |
+| (3b) indent | line 3 starts with `"    "` = `hole.indent` |
+| (4) boundary | `statement_run` returns `[If, Return]`: the 2nd and 3rd statements of `mean`'s body |
+| (5) trivial | `If` and `Return` are not placeholders |
+| (6) determinism | `function_body(source)` again contains this hole |
+
+Result: `[]`. The stubbed file of check (3), the lazy answer:
+
+```python
+def mean(xs):
+    """Return the arithmetic mean of a non-empty list."""
+    pass
+def log_call(name, level="info"):
+    ...
+```
+
+`check_source(source, name)` returns no violations for any of the five strategies on this file.
+
+**Where this goes next:** `holes.py` says both `mean` and `log_call` are *well-formed* holes. It
+cannot say whether the repo's tests *check* them. In `extract.py`, the stub above makes
+`test_mean` fail (`mean` returns `None` instead of 2) so `mean` is KEPT, while `test_log` still
+passes with `log_call` stubbed out (it asserts nothing), so `log_call` is REJECTED. That is the
+job of the `verify` step (B4).
 
 ## 4. Check your understanding
 
-*To be written at the end of Part A.*
+**Q1.** Why does `split_lines` not use `str.splitlines()`?
+**A1.** `splitlines()` also breaks on `\f`, `\v`, `\x1c`-`\x1e`, `\x85`, `\u2028` and `\u2029`.
+Python's parser only breaks on `\n`, `\r\n` and `\r`, so after any of those characters every
+line number would disagree with `ast`, and holes would cut the wrong lines.
+
+**Q2.** A hole's stub (`prefix + indent + "pass\n" + suffix`) parses. Why is that not enough,
+and which two checks cover what it misses?
+**A2.** A stub can parse while being a different program. With the wrong indent, `pass` can land
+at another nesting level (after a docstring-only function, at column 0, it becomes a module-level
+statement): check (3b) `indent` catches that. A hole starting at an `elif` turns the `elif`
+branch into a separate statement after the `if`, and a hole that starts on a comment or spans two
+blocks also parses: check (4) `boundary` (`statement_run`, with `is_elif`) catches those.
+
+**Q3.** `function_body` and `function_body_no_doc` find exactly the same number of holes in the
+standard library. Why, and when would the counts differ?
+**A3.** They select the same functions with the same skip rules; only the start line differs.
+They differ only for a function written `"""Doc."""; code` on one line: `function_body` must skip
+it (its hole would start mid-line, after the docstring) while `function_body_no_doc` starts at the
+docstring line, which starts its line. That pattern never occurs in the stdlib (but does in
+`tests/fixtures/semicolons.py`).
+
+**Q4.** `statement_span` is "random". Why does it not use the `random` module, and what makes
+the result identical on every machine?
+**A4.** `random` only guarantees that `random()` repeats across Python versions, not `randrange`
+or `choice`, and `hash()` of a string changes at every run. `span_choice` takes the sha256 of
+the seed, the qualname and the function's own text and reduces it modulo the number of legal
+spans; sha256 is a fixed standard, so the same function always gets the same span.
+
+**Q5.** Why does `check_invariants` re-run the strategy (check 6), and why does `check_source`
+also compare two full runs as lists?
+**A5.** Tasks must be identical on every run: the same repo at the same commit must give the same
+task ids and the same train/test contents. Check (6) proves each hole comes back
+(`hole in info.rerun(kind)`, a set). A set ignores order, so a strategy returning the same holes in
+a different order would pass it; `check_source` compares two runs as lists, because the order of
+holes decides the order of tasks in the output files.
