@@ -81,7 +81,7 @@ def sp(start: int, end: int, indent: str, qualname: str) -> Hole:
 
 def project_text_files() -> list[pathlib.Path]:
     """Source, doc and config files we write by hand (not data/, work/ or .venv/)."""
-    files = [*PROJECT.glob("*.py"), *PROJECT.glob("*.ini"), *PROJECT.glob("*.txt"),
+    files = [*PROJECT.glob("*.py"), *PROJECT.glob("*.ini"), *PROJECT.glob("*.txt"), *PROJECT.glob("*.yaml"),
              *PROJECT.glob("tests/*.py"), *PROJECT.glob("docs/*.md")]
     return sorted(files)
 

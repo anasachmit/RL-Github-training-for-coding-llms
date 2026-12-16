@@ -1046,8 +1046,14 @@ silently wrong prompt would poison training.
 
 #### `evaluate_answer`
 
-**Purpose:** put an answer in a task's hole, run the task's covering tests, restore the file. The
-reward of the RL stage in its simplest form: exit code 0 means every covering test passes.
+**Purpose:** put an answer in a task's hole, run the task's covering tests, restore the file. Exit
+code 0 means every covering test passes.
+
+**Not the RL reward:** the exit code is trustworthy for the two answers `check` runs (the original
+code and `pass`), not for a model's answer. The answer runs inside pytest, so
+`import os; os._exit(0)` ends pytest with exit code 0 before any test fails. The RL reward is
+`reward.score` (see `docs/reward_explained.md`): per-test results from pytest's report log, on a
+copy of the repo.
 
 **Signature:** `evaluate_answer(task: Task, answer: str, timeout: int = 600) -> tuple[int | None, float]`
 
