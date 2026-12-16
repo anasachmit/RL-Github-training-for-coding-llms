@@ -30,3 +30,22 @@ fim_tokens:
 stop_strings:
   qwen: ["<|endoftext|>", "<|fim_pad|>", "<|file_sep|>", "<|repo_name|>", "<|im_end|>",
          "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"]
+
+# How a chat prompt becomes the model's input text (prompts.model_input): {message} is replaced
+# by prompts.render's chat text. Qwen2.5's own template, with its default system message.
+chat_template:
+  qwen: "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n"
+
+# Sampling for the learnability pilot: kaggle/generate.ipynb reads this section (with
+# model.name and stop_strings above).
+generation:
+  n: 8                 # completions per prompt (one GRPO group)
+  temperature: 1.0
+  top_p: 1.0
+  # The longest target of the 544 pilot tasks is 488 tokens (p99 402): room for a chat reply's
+  # fence and a little prose. A completion cut at this limit is still scored.
+  max_tokens: 768
+  seed: 0
+  # vLLM's context length: the longest prompt plus max_tokens must fit (FIM prompts of the pilot
+  # are at most about 2 500 tokens; imports above the window are not counted in window_tokens).
+  max_model_len: 8192

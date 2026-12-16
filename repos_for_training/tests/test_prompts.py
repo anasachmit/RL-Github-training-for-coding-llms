@@ -20,7 +20,8 @@ from corpus import read_jsonl
 from extract import Task
 from holes import split_lines
 from prompts import (CHAT_CLOSING, INSTRUCTIONS, MARKERS, OMITTED, POOLS, PromptSpec, count_tokens, extract_body,
-                     family_entry, file_context, line_kinds, load_config, render, sample_spec, shift_indent)
+                     family_entry, file_context, line_kinds, load_config, model_input, model_slug, render,
+                     sample_spec, shift_indent)
 from test_extract import MEAN_TARGET, MEAN_TASK, STATS, make_minicalc
 from test_probes import BOUNDS, CLAMP_TARGET, CLAMP_TASK
 
@@ -187,6 +188,30 @@ def test_render_chat(toy: Path, tokenizer: object) -> None:
     assert prompt == (INSTRUCTIONS[3] + "\n\nFile `minicalc/stats.py`:\n```python\n" + "".join(lines[:2])
                       + "    <MISSING CODE>\n" + "".join(lines[5:]) + "```\n\n" + CHAT_CLOSING)
     assert "raise ValueError" not in prompt  # the hidden code is not shown
+
+
+def test_model_slug() -> None:
+    assert model_slug() == "Qwen2.5-Coder-1.5B"
+    assert model_slug({"model": {"name": "org/My Model:v2"}}) == "My-Model-v2"
+
+
+def test_model_input_wraps_only_chat_prompts(toy: Path) -> None:
+    config = load_config()
+    fim = model_input(MEAN_TASK, FIM, WordTokenizer(), config)
+    assert fim == render(MEAN_TASK, FIM, WordTokenizer(), config)
+    chat = model_input(MEAN_TASK, CHAT[0], WordTokenizer(), config)
+    message = render(MEAN_TASK, CHAT[0], WordTokenizer(), config)
+    assert chat.startswith("<|im_start|>system\n") and chat.endswith("<|im_end|>\n<|im_start|>assistant\n")
+    assert "<|im_start|>user\n" + message + "<|im_end|>" in chat  # the message unchanged, braces included
+    without = {**config, "chat_template": {}}
+    with pytest.raises(KeyError, match="chat_template"):
+        model_input(MEAN_TASK, CHAT[0], WordTokenizer(), without)
+
+
+def test_config_has_the_generation_settings() -> None:
+    generation = load_config()["generation"]
+    assert (generation["n"], generation["temperature"]) == (8, 1.0)
+    assert generation["max_tokens"] >= 512 and generation["max_model_len"] > generation["max_tokens"]
 
 
 def test_render_never_shows_a_test_file(toy: Path) -> None:

@@ -13,6 +13,8 @@ presentation of each prompt is drawn from a small set of variations:
 
   sample_spec(task_id, step, pool)  -> PromptSpec   fixed by sha256: one spec per GRPO group
   render(task, spec, tokenizer)     -> str          the prompt (for chat: the user message)
+  model_input(task, spec, tokenizer)-> str          the exact text sent to the model (chat: wrapped
+                                                    in the family's chat template)
   extract_body(raw, task, spec)     -> str          the answer as the hole's lines, or ""
 
 The held-out instructions and marker are never drawn for training: evaluating on them measures
@@ -137,6 +139,20 @@ def load_tokenizer(config: dict | None = None) -> object:
     tokenizer = Tokenizer.from_pretrained((config or load_config())["model"]["tokenizer"])
     # tokenizers >= 1.0 encodes with a compiled tokenizer; older versions encode directly.
     return tokenizer.compile() if hasattr(tokenizer, "compile") else tokenizer
+
+
+def model_slug(config: dict | None = None) -> str:
+    """The model's name as it appears in file names, e.g. "Qwen2.5-Coder-1.5B".
+
+    Args:
+        config (dict | None): the config; None = load_config().
+
+    Returns:
+        str: the part of model.name after the last "/", with anything but letters, digits, ".",
+        "_" and "-" replaced by "-".
+    """
+    name = (config or load_config())["model"]["name"]
+    return re.sub(r"[^A-Za-z0-9._-]", "-", name.rsplit("/", 1)[-1])
 
 
 def count_tokens(tokenizer: object, text: str) -> int:
@@ -298,6 +314,33 @@ def render(task: Task, spec: PromptSpec, tokenizer: object, config: dict | None 
         return (f"{INSTRUCTIONS[spec.instruction_id]}\n\nFile `{task.file_path}`:\n```python\n"
                 f"{before}{task.indent}{MARKERS[spec.marker_id]}\n{after}```\n\n{CHAT_CLOSING}")
     raise ValueError(f"unknown prompt format {spec.format!r}")
+
+
+def model_input(task: Task, spec: PromptSpec, tokenizer: object, config: dict | None = None) -> str:
+    """The exact text the model receives for a task.
+
+    For "fim", render's prompt is already that text. For "chat", render gives the user message,
+    and the family's chat template (config.yaml chat_template) wraps it, so that a sampler (vLLM
+    on Kaggle) needs nothing but this string.
+
+    Args:
+        task (Task): the task.
+        spec (PromptSpec): the presentation.
+        tokenizer (object): counts the window's tokens.
+        config (dict | None): the config; None = load_config().
+
+    Returns:
+        str: the model's input.
+
+    Raises:
+        KeyError: if the family has no chat template (for a chat spec).
+    """
+    config = config or load_config()
+    prompt = render(task, spec, tokenizer, config)
+    if spec.format != "chat":
+        return prompt
+    # str.replace, not str.format: the message is code, full of braces.
+    return family_entry(config, "chat_template").replace("{message}", prompt)
 
 
 # ---------------------------------------------------------------- reading an answer back

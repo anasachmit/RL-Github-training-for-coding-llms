@@ -214,13 +214,24 @@ def test_mutants_reads_the_task_file(toy: Path) -> None:
 @needs_reportlog
 def test_quality_of_a_well_tested_task(toy: Path) -> None:
     # The only survivor changes the message of the ValueError: pytest.raises(ValueError) never reads it.
-    assert quality(MEAN_TASK, workers=4) == {"n": 7, "k_cov": 6, "k_full": 6, "Q_raw": 0.8571, "Q_rel": 1.0,
-                                             "survivors": ["constant"], "error": None}
+    assert quality(MEAN_TASK, workers=4, full_suite=True) == {
+        "n": 7, "k_cov": 6, "k_full": 6, "Q_raw": 0.8571, "Q_rel": 1.0, "survivors": ["constant"], "error": None}
+
+
+@needs_reportlog
+def test_fast_mode_is_the_default_and_runs_no_full_suite(toy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    real = reward.score_many
+    monkeypatch.setattr(reward, "score_many", lambda jobs, **kw: calls.append(jobs) or real(jobs, **kw))
+    assert quality(MEAN_TASK, workers=4) == {"n": 7, "k_cov": 6, "Q_raw": 0.8571, "survivors": ["constant"],
+                                             "error": None}
+    assert [len(jobs) for jobs in calls] == [7]                      # the mutants on T_f, nothing else
+    assert all(tests is None for _, _, tests in calls[0])            # None = the covering tests
 
 
 @needs_reportlog
 def test_quality_of_a_weak_task(toy: Path) -> None:
-    q = quality(CLAMP_TASK, workers=4)
+    q = quality(CLAMP_TASK, workers=4, full_suite=True)
     # The test only uses a value inside [low, high]: the two clamping branches are never checked.
     assert (q["n"], q["k_cov"], q["k_full"], q["Q_raw"], q["Q_rel"]) == (10, 4, 4, 0.4, 1.0)
     assert Counter(q["survivors"]) == {"delete_stmt": 4, "return_none": 2}
@@ -229,7 +240,7 @@ def test_quality_of_a_weak_task(toy: Path) -> None:
 @needs_reportlog
 def test_the_full_suite_kills_what_the_covering_tests_miss(toy: Path) -> None:
     only_mean = dataclasses.replace(MEAN_TASK, covering_tests=[MEAN])  # test_mean_empty left out
-    q = quality(only_mean, workers=4)
+    q = quality(only_mean, workers=4, full_suite=True)
     assert (q["n"], q["k_cov"], q["k_full"], q["Q_raw"], q["Q_rel"]) == (7, 4, 6, 0.5714, 0.6667)
     assert sorted(q["survivors"]) == ["constant", "delete_stmt", "delete_stmt"]  # the empty-list checks
 
@@ -239,7 +250,7 @@ def test_only_the_survivors_run_on_the_full_suite(toy: Path, monkeypatch: pytest
     calls = []
     real = reward.score_many
     monkeypatch.setattr(reward, "score_many", lambda jobs, **kw: calls.append(jobs) or real(jobs, **kw))
-    quality(MEAN_TASK, workers=4)
+    quality(MEAN_TASK, workers=4, full_suite=True)
     assert [len(jobs) for jobs in calls] == [7, 1]  # 7 mutants on T_f, then the 1 survivor on the suite
 
 
@@ -247,10 +258,11 @@ def test_only_the_survivors_run_on_the_full_suite(toy: Path, monkeypatch: pytest
 def test_quality_when_the_original_code_fails(toy: Path) -> None:
     broken = dataclasses.replace(MEAN_TASK, covering_tests=["tests/test_stats.py::test_gone"])
     q = quality(broken)
-    assert (q["n"], q["k_cov"], q["Q_raw"]) == (7, None, None)
-    assert q["error"] == "the original code fails its covering tests in the sandbox"
+    assert q == {"n": 7, "k_cov": None, "Q_raw": None, "survivors": [],
+                 "error": "the original code fails its covering tests in the sandbox"}
     write_suite(toy, [MEAN, MEAN_EMPTY, LOG, CLAMP_TEST, "tests/test_stats.py::test_gone"])
-    q = quality(MEAN_TASK)
+    assert quality(MEAN_TASK)["error"] is None  # the default never runs the (broken) full suite
+    q = quality(MEAN_TASK, full_suite=True)
     assert (q["k_cov"], q["Q_raw"], q["k_full"], q["Q_rel"]) == (6, 0.8571, None, None)  # Q_raw still valid
     assert q["error"].startswith("the original code fails the full stable suite")
 
@@ -261,12 +273,16 @@ def test_main_prints_quality_and_survivors(toy: Path, capsys: pytest.CaptureFixt
         "".join(json.dumps(t.to_dict()) + "\n" for t in (MEAN_TASK, CLAMP_TASK)), encoding="utf-8")
     mutants_module.main(["--per-repo", "2", "--workers", "4"])
     out = capsys.readouterr().out
-    assert "n 7  k_cov 6  k_full 6  Q_raw 0.8571  Q_rel 1.0  survivors {'constant': 1}" in out
+    assert "n 7  k_cov 6  Q_raw 0.8571  survivors {'constant': 1}" in out and "Q_rel" not in out
     assert "survives constant: 'raise ValueError(\"empty list\")' -> 'raise ValueError(\"\")'" in out
     table = {line.split()[0]: line.split()[1:] for line in out.splitlines()
              if line.split()[:1] and line.split()[0] in OPERATORS}
     assert table["delete_stmt"] == ["8", "4"] and table["constant"] == ["1", "1"]
     assert "Q_raw: median 0.63, min 0.40, max 0.86 over 2 tasks" in out
+    mutants_module.main(["--per-repo", "2", "--workers", "4", "--full-suite"])
+    out = capsys.readouterr().out
+    assert "n 7  k_cov 6  k_full 6  Q_raw 0.8571  Q_rel 1.0  survivors {'constant': 1}" in out
+    assert "Q_rel: median 1.00, min 1.00, max 1.00 over 2 tasks" in out
 
 
 # ---------------------------------------------------------------- real tasks (on demand)

@@ -2,10 +2,16 @@
 
   data/tasks.jsonl --> for each task not done yet, in parallel processes:
                          probes.probe_report  (6 cheap wrong answers -> reward each)
-                         mutants.quality      (up to 20 mutants -> n, k_cov, k_full, Q_raw, Q_rel, survivors)
+                         mutants.quality      (up to 10 mutants -> n, k_cov, Q_raw, survivors)
                    --> data/exercises.jsonl   one line per task: all Task fields + "probes" + "quality"
-                   --> summary per strategy   % of exercises fooled by a probe; Q_raw and Q_rel
-                                              quartiles; the most frequent surviving operators
+                   --> summary per strategy   % of exercises fooled by a probe; Q_raw quartiles;
+                                              the most frequent surviving operators
+
+Fast mode is the default: 10 mutants per task, run on the covering tests only. --full-suite
+(an audit) also runs the survivors on the repo's whole stable suite and adds k_full and Q_rel to
+the records: a test that never executes the hole cannot detect a change inside it, so k_full is
+almost k_cov by construction (Q_rel was 1.0 on 27 of 28 real tasks), and those runs were the
+slowest part. See docs/exercises_explained.md.
 
 No model is involved: these are properties of the task and its tests. Later steps select or
 weight exercises with them (a task fooled by a probe, or with a low Q_raw, rewards shortcuts).
@@ -18,8 +24,9 @@ and retried on the next run. Tasks are processed in sha256 order of their ids, s
 Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training):
 
   python3 exercises.py --limit 24 --workers 8     # a first sample
-  python3 exercises.py --workers 8                # everything not done yet (hours: use tmux)
+  python3 exercises.py --workers 8                # everything not done yet (long: use tmux)
   python3 exercises.py --summary-only             # the summary of data/exercises.jsonl
+  python3 exercises.py --full-suite --max-n 20 --out data/debug/exercises_audit.jsonl   # audit
 """
 
 from __future__ import annotations
@@ -43,6 +50,7 @@ from extract import DATA, Task, append_jsonl_rows
 
 EXERCISES = DATA / "exercises.jsonl"
 ERRORS = DATA / "debug" / "exercises_errors.jsonl"
+MAX_N = 10  # mutants per task in the default fast mode (Q_raw then moves in steps of 0.1)
 
 
 # ---------------------------------------------------------------- one exercise
@@ -63,15 +71,17 @@ def exercise_timeout(task: Task) -> float:
     return max(mutants.MIN_TIMEOUT, mutants.TIMEOUT_FACTOR * task.tests_runtime_s)
 
 
-def build_exercise(row: dict, max_n: int = mutants.MAX_MUTANTS) -> dict:
+def build_exercise(row: dict, max_n: int = MAX_N, full_suite: bool = False) -> dict:
     """The exercise record of one task (runs in a worker process).
 
     Args:
         row (dict): a line of data/tasks.jsonl (a dict, cheap to send to another process).
         max_n (int): the most mutants.
+        full_suite (bool): also measure k_full and Q_rel (the audit mode of mutants.quality).
 
     Returns:
-        dict: all Task fields, then "probes" ({name: reward}) and "quality" (see mutants.quality).
+        dict: all Task fields, then "probes" ({name: reward}) and "quality" (see mutants.quality:
+        n, k_cov, Q_raw, survivors, error; plus k_full and Q_rel with full_suite).
 
     Raises:
         Exception: whatever the measurement raises (a moved checkout, a missing env, an
@@ -80,7 +90,7 @@ def build_exercise(row: dict, max_n: int = mutants.MAX_MUTANTS) -> dict:
     task = Task.from_dict(row)
     cache = reward.RewardCache()  # per task: the worker lives long, its memory should not grow
     report = probes.probe_report(task, timeout=exercise_timeout(task), cache=cache)
-    quality = mutants.quality(task, max_n=max_n, cache=cache)
+    quality = mutants.quality(task, max_n=max_n, cache=cache, full_suite=full_suite)
     return {**task.to_dict(), "probes": report, "quality": quality}
 
 
@@ -152,7 +162,8 @@ def progress_line(i: int, total: int, task_id: str, record: dict | None, error: 
         started (float): time.monotonic() at the start of the run.
 
     Returns:
-        str: e.g. "[  3/544] id  probes 1/6  Q_raw 0.85  Q_rel 1.0   (2.0 tasks/min, ~4h31m left)".
+        str: e.g. "[  3/544] id  probes 1/6  Q_raw 0.8   (6.0 tasks/min, ~1h30m left)"; Q_rel is
+        shown too when the record has it (--full-suite).
     """
     elapsed = time.monotonic() - started
     rate = i / elapsed * 60 if elapsed > 0 else 0.0
@@ -162,11 +173,11 @@ def progress_line(i: int, total: int, task_id: str, record: dict | None, error: 
         return f"[{i:>4}/{total}] {task_id}  ERROR {error}  {pace}"
     passed = sum(1 for r in record["probes"].values() if r == 1.0)
     q = record["quality"]
-    return (f"[{i:>4}/{total}] {task_id}  probes {passed}/{len(record['probes'])}  "
-            f"Q_raw {q['Q_raw']}  Q_rel {q['Q_rel']}  {pace}")
+    rel = f"  Q_rel {q['Q_rel']}" if "Q_rel" in q else ""
+    return f"[{i:>4}/{total}] {task_id}  probes {passed}/{len(record['probes'])}  Q_raw {q['Q_raw']}{rel}  {pace}"
 
 
-def run(rows: list[dict], out: Path, errors: Path, workers: int, max_n: int,
+def run(rows: list[dict], out: Path, errors: Path, workers: int, max_n: int, full_suite: bool = False,
         mp_context: str | None = None, emit: Callable[[str], None] = print) -> tuple[int, int]:
     """Build the exercises of rows, appending each record (or error) as soon as it is ready.
 
@@ -176,6 +187,7 @@ def run(rows: list[dict], out: Path, errors: Path, workers: int, max_n: int,
         errors (Path): data/debug/exercises_errors.jsonl.
         workers (int): worker processes; 1 = in this process (no pool).
         max_n (int): the most mutants per task.
+        full_suite (bool): the audit mode (k_full and Q_rel), see build_exercise.
         mp_context (str | None): multiprocessing start method ("fork", "spawn", ...); None = the
             platform's default.
         emit (Callable[[str], None]): where progress lines go.
@@ -202,12 +214,12 @@ def run(rows: list[dict], out: Path, errors: Path, workers: int, max_n: int,
 
     if workers <= 1:
         for row in rows:
-            finish(row, lambda row=row: build_exercise(row, max_n))
+            finish(row, lambda row=row: build_exercise(row, max_n, full_suite))
         return written, failed
     context = multiprocessing.get_context(mp_context) if mp_context else None
     pool = ProcessPoolExecutor(max_workers=workers, mp_context=context)
     try:
-        futures: dict[Future, dict] = {pool.submit(build_exercise, row, max_n): row for row in rows}
+        futures: dict[Future, dict] = {pool.submit(build_exercise, row, max_n, full_suite): row for row in rows}
         for future in as_completed(futures):
             finish(futures[future], future.result)
     except KeyboardInterrupt:
@@ -240,8 +252,8 @@ def summarize(records: list[dict]) -> list[dict]:
         list[dict]: one dict per strategy (sorted), then "ALL" if there are several, with:
             strategy, n, unusable (the original code failed in the sandbox: no measurement),
             fooled (usable exercises where at least one probe scores 1), q_raw / q_rel
-            (five_numbers, over the tasks where they were measured) with their counts,
-            survivors (Counter of surviving operators).
+            (five_numbers, over the tasks where they were measured; q_rel only exists in
+            --full-suite records) with their counts, survivors (Counter of surviving operators).
     """
     groups: dict[str, list[dict]] = {}
     for record in records:
@@ -255,7 +267,7 @@ def summarize(records: list[dict]) -> list[dict]:
         # otherwise every probe "fails" for the wrong reason.
         usable = [r for r in group if r["quality"]["k_cov"] is not None]
         q_raw = [r["quality"]["Q_raw"] for r in usable if r["quality"]["Q_raw"] is not None]
-        q_rel = [r["quality"]["Q_rel"] for r in usable if r["quality"]["Q_rel"] is not None]
+        q_rel = [r["quality"]["Q_rel"] for r in usable if r["quality"].get("Q_rel") is not None]
         rows.append({
             "strategy": strategy, "n": len(group), "unusable": len(group) - len(usable),
             "usable": len(usable), "fooled": sum(1 for r in usable if any(v == 1.0 for v in r["probes"].values())),
@@ -276,6 +288,8 @@ def summary_lines(rows: list[dict]) -> list[str]:
         for name in ("q_raw", "q_rel"):
             values = row[name]
             label = "Q_raw" if name == "q_raw" else "Q_rel"
+            if values is None and name == "q_rel":
+                continue  # fast-mode records have no Q_rel: nothing to say
             if values is None:
                 lines.append(f"  {label}: not measured")
             else:
@@ -305,8 +319,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--errors", default=str(ERRORS), help="where failed tasks are logged")
     p.add_argument("--workers", type=int, default=4, help="worker processes = pytest runs at a time (default 4)")
     p.add_argument("--limit", type=int, default=None, help="do at most this many tasks in this run")
-    p.add_argument("--max-n", type=int, default=mutants.MAX_MUTANTS,
-                   help=f"mutants per task (default {mutants.MAX_MUTANTS})")
+    p.add_argument("--max-n", type=int, default=MAX_N, help=f"mutants per task (default {MAX_N})")
+    p.add_argument("--full-suite", action="store_true",
+                   help="audit: also run the survivors on the whole stable suite (adds k_full and Q_rel; slow)")
     p.add_argument("--summary-only", action="store_true", help="only print the summary of --out")
     args = p.parse_args(argv)
     out, errors = Path(args.out), Path(args.errors)
@@ -321,7 +336,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"{len(rows)} tasks: {len(done & {r['task_id'] for r in rows})} already done, {len(todo)} to do now, "
               f"{args.workers} worker(s)", flush=True)
         try:
-            written, failed = run(todo, out, errors, args.workers, args.max_n,
+            written, failed = run(todo, out, errors, args.workers, args.max_n, args.full_suite,
                                   emit=lambda line: print(line, flush=True))
         except KeyboardInterrupt:
             sys.exit(f"\ninterrupted: the records written so far are in {out.as_posix()}; rerun to resume")

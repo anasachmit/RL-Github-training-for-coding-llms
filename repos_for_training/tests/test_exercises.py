@@ -25,8 +25,9 @@ from test_probes import CLAMP_TASK
 from test_reward import needs_reportlog
 
 MEAN_PROBES = {"return_none": 0.0, "first_arg": 0.0, "raise_nie": 0.0, "return_true": 0.0, "return_false": 0.0}
-MEAN_QUALITY = {"n": 7, "k_cov": 6, "k_full": 6, "Q_raw": 0.8571, "Q_rel": 1.0, "survivors": ["constant"],
-                "error": None}
+MEAN_QUALITY = {"n": 7, "k_cov": 6, "Q_raw": 0.8571, "survivors": ["constant"], "error": None}  # fast mode
+MEAN_AUDIT = {"n": 7, "k_cov": 6, "k_full": 6, "Q_raw": 0.8571, "Q_rel": 1.0, "survivors": ["constant"],
+              "error": None}  # --full-suite
 BROKEN_TASK = dataclasses.replace(MEAN_TASK, task_id="toy__minicalc:minicalc/stats.py:gone@L3",
                                   target="    not the code\n")  # load_parts will refuse it
 
@@ -76,6 +77,8 @@ def test_progress_line() -> None:
     record = {"probes": {"a": 1.0, "b": 0.0}, "quality": {"Q_raw": 0.5, "Q_rel": 1.0}}
     line = progress_line(1, 4, "t1", record, None, started=0.0)
     assert line.startswith("[   1/4] t1  probes 1/2  Q_raw 0.5  Q_rel 1.0  (")
+    fast = {"probes": {"a": 0.0}, "quality": {"Q_raw": 0.7}}
+    assert progress_line(1, 4, "t1", fast, None, started=0.0).startswith("[   1/4] t1  probes 0/1  Q_raw 0.7  (")
     assert "ERROR ValueError: x" in progress_line(2, 4, "t2", None, "ValueError: x", started=0.0)
 
 
@@ -111,6 +114,14 @@ def test_summarize_pools_per_strategy_and_all() -> None:
     assert lines[4] == "  surviving operators: constant 2 (67 %), delete_stmt 1 (33 %)"
 
 
+def test_fast_records_have_no_q_rel_line() -> None:
+    fast = {"strategy": "block", "probes": {"a": 0.0}, "quality": {"k_cov": 3, "Q_raw": 0.3, "survivors": []}}
+    [row] = summarize([fast])
+    assert row["q_rel"] is None and row["n_q_rel"] == 0
+    lines = summary_lines([row])
+    assert not any("Q_rel" in line for line in lines) and any(line.startswith("  Q_raw  min 0.30") for line in lines)
+
+
 def test_a_single_strategy_has_no_all_row() -> None:
     assert [r["strategy"] for r in summarize([record("tail", {}, 1, 1.0, 1.0, [])])] == ["tail"]
 
@@ -124,6 +135,25 @@ def test_build_exercise(toy: Path) -> None:
     assert {k: row[k] for k in MEAN_TASK.to_dict()} == MEAN_TASK.to_dict()  # every Task field, unchanged
     assert row["probes"] == MEAN_PROBES
     assert row["quality"] == MEAN_QUALITY
+
+
+@needs_reportlog
+def test_full_suite_audit_adds_k_full_and_q_rel(toy: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert build_exercise(MEAN_TASK.to_dict(), full_suite=True)["quality"] == MEAN_AUDIT
+    write_tasks(toy, [MEAN_TASK])
+    main(["--workers", "1", "--full-suite", "--max-n", "20"])
+    out = capsys.readouterr().out
+    assert "Q_rel 1.0" in out and "  Q_rel  min 1.00" in out
+    assert read(toy / "data" / "exercises.jsonl")[0]["quality"] == MEAN_AUDIT
+
+
+def test_max_n_default_is_the_fast_mode(monkeypatch: pytest.MonkeyPatch, toy: Path) -> None:
+    seen = []
+    monkeypatch.setattr(exercises, "run", lambda rows, out, errors, workers, max_n, full_suite, **kw:
+                        seen.append((max_n, full_suite)) or (0, 0))
+    write_tasks(toy, [MEAN_TASK])
+    main([])
+    assert seen == [(10, False)]
 
 
 @needs_reportlog
@@ -192,8 +222,8 @@ def test_missing_task_file(toy: Path) -> None:
 def test_worker_pool_gives_the_same_records(toy: Path) -> None:
     rows = [MEAN_TASK.to_dict(), CLAMP_TASK.to_dict()]
     lines = []
-    assert run(rows, toy / "seq.jsonl", toy / "err.jsonl", 1, 20) == (2, 0)
-    assert run(rows, toy / "pool.jsonl", toy / "err.jsonl", 2, 20, mp_context="fork", emit=lines.append) == (2, 0)
+    assert run(rows, toy / "seq.jsonl", toy / "err.jsonl", 1, 10) == (2, 0)
+    assert run(rows, toy / "pool.jsonl", toy / "err.jsonl", 2, 10, mp_context="fork", emit=lines.append) == (2, 0)
     by_id = lambda path: {r["task_id"]: r for r in read(path)}  # noqa: E731 - completion order may differ
     assert by_id(toy / "pool.jsonl") == by_id(toy / "seq.jsonl")
     assert len(lines) == 2

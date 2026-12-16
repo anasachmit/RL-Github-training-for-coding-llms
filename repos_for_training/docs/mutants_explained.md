@@ -1,7 +1,9 @@
 # mutants.py explained
 
 > Status: **Q3 complete** (one step): mutants, quality, the command-line check, the worked example
-> and the quiz.
+> and the quiz. Pilot step 1: the full-suite runs (`k_full`, `Q_rel`) are off by default and
+> become an audit option, `full_suite=True` / `--full-suite` (see "Why the full suite is off by
+> default" below).
 
 ## 1. Overview
 
@@ -32,15 +34,24 @@ by it.
 
 | key | meaning |
 |---|---|
-| `n` | mutants generated (at most 20) |
+| `n` | mutants generated (at most `max_n`: 20 here, 10 in `exercises.py`) |
 | `k_cov` | mutants killed by the task's covering tests `T_f` (the reward's tests) |
-| `k_full` | mutants killed by the repo's whole stable suite (`data/tests/<id>.json`) |
 | `Q_raw` | `k_cov / n`: the share of the hole's mutations the reward notices |
-| `Q_rel` | `k_cov / k_full`: the same, among the mutants the whole suite can kill (`None` if `k_full = 0`) |
 | `survivors` | operator names of the mutants `T_f` did not kill, in mutant order |
 | `error` | why a value could not be measured (the original code failing in the sandbox), else `None` |
+| `k_full` | only with `full_suite=True`: mutants killed by the repo's whole stable suite (`data/tests/<id>.json`) |
+| `Q_rel` | only with `full_suite=True`: `k_cov / k_full`, the same among the mutants the whole suite can kill (`None` if `k_full = 0`) |
 
-**Reading `Q_raw` and `Q_rel` together:** `Q_raw` is the reward's quality. A survivor can still be
+**Why the full suite is off by default.** `T_f` is (B3) every stable test that executes at least
+one line of the hole. A test that never executes the hole cannot detect a change inside it, so
+the whole suite kills almost exactly the mutants `T_f` kills: `k_full ~ k_cov` by construction.
+"Almost": coverage was measured once, on the original code, and misses effects such as state
+shared between tests, or a generator that is called but never iterated (deleting its `yield`
+changes what the call returns). Measured: `Q_rel = 1.0` on 27 of the 28 real tasks of Q3 and the
+Q4 trial; the exception was 0.91. The full-suite runs were the most expensive part of `quality`
+and brought almost no information. They stay available for audits.
+
+**Reading `Q_raw` and `Q_rel` together (audit mode):** `Q_raw` is the reward's quality. A survivor can still be
 harmless: an **equivalent mutant** has the same behaviour as the target (no test could ever kill
 it). The whole stable suite gives a reference. A survivor it also misses is either equivalent or
 untested everywhere in the repo; a survivor it kills shows a check that exists elsewhere but is
@@ -63,9 +74,10 @@ stable suite) and `data/repos.jsonl` (`test_runtime_s`, for the time limit).
  quality(task) = summarize(measure(task)):
    original target on T_f in the sandbox = 1?          (else error: no measurement)
    every mutant on T_f (score_many)                    --> killed_cov
-   survivors only: original on the full suite = 1?     (once per repo; else error: k_full unknown)
-                   each survivor on the full suite     --> killed_full
-   n, k_cov, k_full = k_cov + survivors killed, Q_raw, Q_rel, survivors
+   only with full_suite=True:
+     survivors only: original on the full suite = 1?   (once per repo; else error: k_full unknown)
+                     each survivor on the full suite   --> killed_full
+   n, k_cov, Q_raw, survivors, error  (+ k_full = k_cov + survivors killed, Q_rel with full_suite)
 ```
 
 ## 2. Function by function
@@ -223,8 +235,9 @@ by the full suite. `k_full` is then unknown, and `quality` says so instead of re
 1. The original target on `T_f`, in the sandbox, must score 1.0; otherwise nothing can be measured
    (`error`).
 2. Every mutant on `T_f` (`reward.score_many`, `workers` at a time): `killed_cov`.
-3. If some survive: the original on the full suite (once per repo) must score 1.0, else `error`;
-   then **only the survivors** on the full suite: `killed_full`.
+3. Only with `full_suite=True`, and if some survive: the original on the full suite (once per
+   repo) must score 1.0, else `error`; then **only the survivors** on the full suite:
+   `killed_full`. Without it, `killed_full` is all `None` and `Measurement.full_suite` is False.
 
 `killed` turns a result into "killed": reward 0.0, a timeout included. An isolation error raises:
 that run says nothing about the mutant.
@@ -235,24 +248,28 @@ per mutant); on real tasks most mutants are killed by `T_f`, so this saves most 
 assumption is that the repo's tests do not depend on their order, which build's repeated runs
 make likely.
 
-**Tests:** `test_only_the_survivors_run_on_the_full_suite` (7 mutants on `T_f`, then 1 on the suite),
-`test_quality_when_the_original_code_fails`.
+**Tests:** `test_fast_mode_is_the_default_and_runs_no_full_suite` (only the 7 runs on `T_f`),
+`test_only_the_survivors_run_on_the_full_suite` (`full_suite=True`: 7 mutants on `T_f`, then 1 on
+the suite), `test_quality_when_the_original_code_fails` (a broken full suite only matters in the
+audit mode).
 
 ### `summarize` and `quality`
 
-**Purpose:** `quality(task, max_n=20, workers=1, cov_timeout=None, full_timeout=None, cache=...)`
-returns `summarize(measure(...))`, the record of the table above. `Q_raw` and `Q_rel` are rounded to 4
-decimals; a value that could not be measured is `None`.
+**Purpose:** `quality(task, max_n=20, workers=1, cov_timeout=None, full_timeout=None, cache=...,
+full_suite=False)` returns `summarize(measure(...))`, the record of the table above: without the
+full suite, `{n, k_cov, Q_raw, survivors, error}`; with it, `k_full` and `Q_rel` are added in their
+old places. `Q_raw` and `Q_rel` are rounded to 4 decimals; a value that could not be measured is
+`None`.
 
 **Tests:** `test_quality_of_a_well_tested_task`, `test_quality_of_a_weak_task`,
 `test_the_full_suite_kills_what_the_covering_tests_miss`.
 
 ### `first_change` and `main`
 
-`python3 mutants.py [--per-repo 1] [--max-n 20] [--workers 4] [--show 2] [--tasks ...]` measures the
-same fixed sample as `reward.py` and `probes.py`: per task its record and the first `--show`
-survivors as `old line -> new line`; then a table per operator (mutants generated, survived) and the
-median, minimum and maximum of `Q_raw` and `Q_rel`.
+`python3 mutants.py [--per-repo 1] [--max-n 20] [--workers 4] [--show 2] [--full-suite] [--tasks ...]`
+measures the same fixed sample as `reward.py` and `probes.py`: per task its record and the first
+`--show` survivors as `old line -> new line`; then a table per operator (mutants generated,
+survived) and the median, minimum and maximum of `Q_raw` (and of `Q_rel` with `--full-suite`).
 
 **Tests:** `test_main_prints_quality_and_survivors`.
 
@@ -278,13 +295,16 @@ Its 7 mutants and what kills them:
 | `delete_stmt` | `return ...` -> `pass` | `test_mean` |
 | `delete_stmt` | the whole `if` -> `pass` | `test_mean_empty` |
 
-`n = 7`, `k_cov = 6`, `Q_raw = 6/7 = 0.8571`. The survivor also survives the whole suite
-(`k_full = 6`), so `Q_rel = 1.0`: no test of the repo reads the message.
+`n = 7`, `k_cov = 6`, `Q_raw = 6/7 = 0.8571`. With `--full-suite`: the survivor also survives the
+whole suite (`k_full = 6`), so `Q_rel = 1.0`: no test of the repo reads the message.
 
 **`clamp`** (the weak task of `docs/probes_explained.md`, one test: `clamp(5, 0, 10) == 5`): 10
 mutants. The two comparison flips and the two mutations of the final `return x` are killed. The
 six mutations of the clamping branches (`return low`/`return high` -> `None` or `pass`, either `if`
 deleted) survive: `Q_raw = 4/10 = 0.4`.
+
+`python3 mutants.py --per-repo 2 --workers 4 --full-suite` (without `--full-suite`, the
+`k_full ...` and `Q_rel ...` parts and the last line are not printed):
 
 ```
 2 tasks, up to 20 mutants each, 4 pytest runs at a time

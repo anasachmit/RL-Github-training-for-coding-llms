@@ -1,7 +1,9 @@
 # prompts.py explained
 
 > Status: **P1 complete** (one step): config.yaml, the prompt specs, rendering, reading answers
-> back, the worked example and the quiz.
+> back, the worked example and the quiz. Pilot step 3 added `model_slug`, `model_input` and the
+> `chat_template` and `generation` sections of config.yaml (for `make_prompts.py` and the Kaggle
+> notebook).
 
 ## 1. Overview
 
@@ -60,12 +62,19 @@ model:   {name: Qwen/Qwen2.5-Coder-1.5B, family: qwen, tokenizer: Qwen/Qwen2.5-C
 prompt:  {formats: [fim, chat], window_tokens: 1500}
 fim_tokens:   {qwen: {prefix: "<|fim_prefix|>", suffix: "<|fim_suffix|>", middle: "<|fim_middle|>"}}
 stop_strings: {qwen: ["<|endoftext|>", "<|fim_pad|>", "<|file_sep|>", ...]}
+chat_template: {qwen: "<|im_start|>system\n...<|im_end|>\n<|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n"}
+generation:   {n: 8, temperature: 1.0, top_p: 1.0, max_tokens: 768, seed: 0, max_model_len: 8192}
 ```
 
-`fim_tokens` and `stop_strings` are **adapter tables**: one entry per model family, chosen by
-`model.family`. Supporting another family (DeepSeek-Coder, StarCoder2, ...) means adding its entries.
+`fim_tokens`, `stop_strings` and `chat_template` are **adapter tables**: one entry per model
+family, chosen by `model.family`. Supporting another family (DeepSeek-Coder, StarCoder2, ...) means adding its entries.
 The tokenizer is the smallest repo of the family: all Qwen2.5-Coder sizes share one tokenizer.
 The file lives next to the code (it is versioned), not in `data/`.
+
+`generation` is the sampling of the learnability pilot (`kaggle/generate.ipynb` reads it):
+`n = 8` completions per prompt (one GRPO group), temperature 1.0. `max_tokens = 768` because the
+longest target of the 544 pilot tasks is 488 tokens (p99 402) and a chat reply adds a fence and
+maybe a sentence. `max_model_len` is vLLM's context: the longest prompt plus `max_tokens` must fit.
 
 ### Module constants
 
@@ -171,6 +180,27 @@ test files, so this is a guard); `extract.load_parts`; `file_context`; then:
 
 **Tests:** `test_render_fim`, `test_render_chat` (exact prompts with the real tokenizer),
 `test_render_never_shows_a_test_file`, `test_render_rejects_an_unknown_format`.
+
+### `model_slug`, `model_input`
+
+**Purpose:** `model_slug(config=None)` names the model in file names: the part of `model.name`
+after the last `/`, with anything unusual replaced by `-` (`Qwen/Qwen2.5-Coder-1.5B` ->
+`Qwen2.5-Coder-1.5B`, hence `data/prompts_Qwen2.5-Coder-1.5B.jsonl`).
+
+`model_input(task, spec, tokenizer, config=None) -> str` is the **exact text** the model receives.
+For `fim` it is `render`'s prompt. For `chat` it is the family's `chat_template` with
+`{message}` replaced by `render`'s message.
+
+**Why a template in config.yaml:** the pilot samples on Kaggle with vLLM, from a file of prompts.
+If the sampler applied the chat template, the GPU side would depend on the tokenizer's template
+and on code that must match this one. With the template applied here, the notebook only sends
+strings. The template is the model family's, so it goes in the adapter table.
+
+**Why `str.replace` and not `str.format`:** the message is code, full of `{` and `}`.
+
+**Tests:** `test_model_slug`, `test_model_input_wraps_only_chat_prompts` (the message is inside the
+template unchanged, braces included; a family without a template raises `KeyError`),
+`test_config_has_the_generation_settings`.
 
 ### `HoleContext`, `hole_context`
 

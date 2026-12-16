@@ -6,13 +6,18 @@ Mutants the tests let through ("survivors") show what the tests do not check: an
 gets that part wrong still earns the full reward.
 
   mutants(task, max_n=20) -> [(operator, body)]     up to max_n mutants of the hole
-  quality(task)           -> {n, k_cov, k_full, Q_raw, Q_rel, survivors, error}
+  quality(task)           -> {n, k_cov, Q_raw, survivors, error}
+  quality(task, full_suite=True)
+                          -> the same plus k_full and Q_rel (an audit: much slower)
 
   Q_raw = k_cov / n        share of the mutants the task's covering tests kill (the reward's view)
-  Q_rel = k_cov / k_full   the same, among the mutants the repo's WHOLE stable suite can kill:
-                           a survivor the whole suite misses too may be an equivalent mutant
-                           (same behaviour) or code nobody tests; a low Q_rel means the covering
-                           tests miss checks that exist elsewhere in the repo.
+  Q_rel = k_cov / k_full   the same, among the mutants the repo's WHOLE stable suite can kill.
+
+Q_rel is off by default. The covering tests are, by construction (B3), every stable test that
+executes a line of the hole; a test that never executes the hole cannot see a change inside it,
+so the whole suite kills almost exactly the same mutants (k_full ~ k_cov). Measured: Q_rel was
+1.0 on 27 of 28 real tasks. The full-suite runs were the most expensive part of quality() and
+told almost nothing; full_suite=True (--full-suite) keeps them for audits.
 
 The operators, applied only to code inside the hole:
 
@@ -29,8 +34,9 @@ byte for byte), and each mutant must compile and differ from the target.
 
 Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training):
 
-  python3 mutants.py                       # one task per repo: Q_raw, Q_rel, survivors
+  python3 mutants.py                       # one task per repo: Q_raw, survivors
   python3 mutants.py --per-repo 2 --workers 8 --max-n 20
+  python3 mutants.py --full-suite          # also k_full and Q_rel (audit)
 """
 
 from __future__ import annotations
@@ -390,13 +396,16 @@ class Measurement:
         mutants (list[tuple[str, str]]): (operator, body) of every mutant.
         killed_cov (list[bool]): killed by the covering tests, per mutant.
         killed_full (list[bool | None]): killed by the whole stable suite; None where not run
-            (already killed by the covering tests, which the full suite contains) or not valid.
+            (already killed by the covering tests, which the full suite contains), not valid,
+            or everywhere when the full suite was not requested.
         error (str | None): why the measurement is partial or impossible, else None.
+        full_suite (bool): whether the survivors were run on the full suite (k_full measured).
     """
     mutants: list[tuple[str, str]]
     killed_cov: list[bool]
     killed_full: list[bool | None]
     error: str | None
+    full_suite: bool = False
 
 
 def killed(result: tuple[float, dict]) -> bool:
@@ -412,8 +421,9 @@ def killed(result: tuple[float, dict]) -> bool:
 
 
 def measure(task: Task, max_n: int = MAX_MUTANTS, workers: int = 1, cov_timeout: float | None = None,
-            full_timeout: float | None = None, cache: reward.RewardCache | None = reward.CACHE) -> Measurement:
-    """Run the mutants of a task on its covering tests, and the survivors on the full suite.
+            full_timeout: float | None = None, cache: reward.RewardCache | None = reward.CACHE,
+            full_suite: bool = False) -> Measurement:
+    """Run the mutants of a task on its covering tests (and, on request, the survivors on the full suite).
 
     The full suite contains the covering tests, so a mutant they kill is killed by it too: only
     the survivors are run again (the full suite is the expensive run).
@@ -427,6 +437,8 @@ def measure(task: Task, max_n: int = MAX_MUTANTS, workers: int = 1, cov_timeout:
         full_timeout (float | None): seconds per full-suite run; None = from the repo's
             test_runtime_s (data/repos.jsonl) the same way.
         cache (reward.RewardCache | None): as in reward.score.
+        full_suite (bool): also run the survivors on the whole stable suite (for k_full and
+            Q_rel; see the module docstring for why it is off by default).
 
     Returns:
         Measurement: per-mutant results.
@@ -435,23 +447,23 @@ def measure(task: Task, max_n: int = MAX_MUTANTS, workers: int = 1, cov_timeout:
     found = mutants(task, max_n)
     # A kill means something only if the original passes: check it in the same sandbox.
     if reward.score(task, task.target, timeout=cov_timeout, cache=cache)[0] != 1.0:
-        return Measurement(found, [], [], "the original code fails its covering tests in the sandbox")
+        return Measurement(found, [], [], "the original code fails its covering tests in the sandbox", full_suite)
     results = reward.score_many([(task, body, None) for _, body in found], timeout=cov_timeout,
                                 workers=workers, cache=cache)
     killed_cov = [killed(r) for r in results]
     killed_full: list[bool | None] = [None] * len(found)
     survivors = [i for i, k in enumerate(killed_cov) if not k]
-    if survivors:
+    if survivors and full_suite:
         full = sorted(extract.load_stable_tests(extract.repo_paths(task.repo)))
         full_timeout = full_timeout or max(MIN_TIMEOUT, TIMEOUT_FACTOR * extract.load_record(task.repo).test_runtime_s)
         if not original_passes_full_suite(task, full, full_timeout, cache):
             return Measurement(found, killed_cov, killed_full,
-                               "the original code fails the full stable suite in the sandbox: k_full unknown")
+                               "the original code fails the full stable suite in the sandbox: k_full unknown", True)
         full_results = reward.score_many([(task, found[i][1], full) for i in survivors], timeout=full_timeout,
                                          workers=workers, cache=cache)
         for i, result in zip(survivors, full_results):
             killed_full[i] = killed(result)
-    return Measurement(found, killed_cov, killed_full, None)
+    return Measurement(found, killed_cov, killed_full, None, full_suite)
 
 
 def summarize(m: Measurement) -> dict:
@@ -461,23 +473,31 @@ def summarize(m: Measurement) -> dict:
         m (Measurement): the measurement.
 
     Returns:
-        dict: n, k_cov, k_full, Q_raw, Q_rel, survivors (operator names of the mutants the covering
-        tests did not kill, in mutant order), error. Values that could not be measured are None.
+        dict: n, k_cov, Q_raw, survivors (operator names of the mutants the covering tests did
+        not kill, in mutant order), error; plus k_full and Q_rel only if the full suite was run
+        (m.full_suite). Values that could not be measured are None.
     """
     n = len(m.mutants)
     if not m.killed_cov:  # nothing measured (the original failed), or no mutant at all
-        return {"n": n, "k_cov": None if m.error else 0, "k_full": None if m.error else 0, "Q_raw": None,
-                "Q_rel": None, "survivors": [], "error": m.error}
-    k_cov = sum(m.killed_cov)
-    survivors = [op for (op, _), k in zip(m.mutants, m.killed_cov) if not k]
-    # Killed by the covering tests => killed by the full suite; the others were run on it.
-    k_full = None if m.error else k_cov + sum(1 for k in m.killed_full if k)
-    return {"n": n, "k_cov": k_cov, "k_full": k_full, "Q_raw": round(k_cov / n, 4),
-            "Q_rel": round(k_cov / k_full, 4) if k_full else None, "survivors": survivors, "error": m.error}
+        record = {"n": n, "k_cov": None if m.error else 0, "Q_raw": None, "survivors": [], "error": m.error}
+        full = {"k_full": None if m.error else 0, "Q_rel": None}
+    else:
+        k_cov = sum(m.killed_cov)
+        record = {"n": n, "k_cov": k_cov, "Q_raw": round(k_cov / n, 4),
+                  "survivors": [op for (op, _), k in zip(m.mutants, m.killed_cov) if not k], "error": m.error}
+        # Killed by the covering tests => killed by the full suite; the others were run on it.
+        k_full = None if m.error else k_cov + sum(1 for k in m.killed_full if k)
+        full = {"k_full": k_full, "Q_rel": round(k_cov / k_full, 4) if k_full else None}
+    if not m.full_suite:
+        return record
+    # The audit layout: the full-suite numbers next to their covering-test twins.
+    return {"n": record["n"], "k_cov": record["k_cov"], "k_full": full["k_full"], "Q_raw": record["Q_raw"],
+            "Q_rel": full["Q_rel"], "survivors": record["survivors"], "error": record["error"]}
 
 
 def quality(task: Task, max_n: int = MAX_MUTANTS, workers: int = 1, cov_timeout: float | None = None,
-            full_timeout: float | None = None, cache: reward.RewardCache | None = reward.CACHE) -> dict:
+            full_timeout: float | None = None, cache: reward.RewardCache | None = reward.CACHE,
+            full_suite: bool = False) -> dict:
     """The mutation quality of a task's tests, restricted to the hole.
 
     Args:
@@ -487,15 +507,18 @@ def quality(task: Task, max_n: int = MAX_MUTANTS, workers: int = 1, cov_timeout:
         cov_timeout (float | None): see measure.
         full_timeout (float | None): see measure.
         cache (reward.RewardCache | None): as in reward.score.
+        full_suite (bool): also measure k_full and Q_rel (see measure).
 
     Returns:
-        dict: {"n", "k_cov", "k_full", "Q_raw", "Q_rel", "survivors", "error"}; see summarize.
+        dict: {"n", "k_cov", "Q_raw", "survivors", "error"}, plus "k_full" and "Q_rel" with
+        full_suite; see summarize.
 
     Example:
         The toy task `mean`: 7 mutants, the covering tests kill 6 (the survivor changes the
-        error message, which no test reads): Q_raw 0.8571, Q_rel 1.0, survivors ["constant"].
+        error message, which no test reads): Q_raw 0.8571, survivors ["constant"]; with
+        full_suite=True also k_full 6 and Q_rel 1.0.
     """
-    return summarize(measure(task, max_n, workers, cov_timeout, full_timeout, cache))
+    return summarize(measure(task, max_n, workers, cov_timeout, full_timeout, cache, full_suite))
 
 
 # ---------------------------------------------------------------- command line
@@ -523,6 +546,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--max-n", type=int, default=MAX_MUTANTS, help=f"mutants per task (default {MAX_MUTANTS})")
     p.add_argument("--workers", type=int, default=4, help="pytest runs at the same time (default 4)")
     p.add_argument("--show", type=int, default=2, help="surviving mutants printed per task (default 2)")
+    p.add_argument("--full-suite", action="store_true", help="also run the survivors on the whole suite (Q_rel)")
     args = p.parse_args(argv)
 
     tasks = reward.pick_tasks([Task.from_dict(r) for r in read_jsonl(Path(args.tasks))], args.per_repo)
@@ -532,16 +556,18 @@ def main(argv: list[str] | None = None) -> None:
     t0 = time.monotonic()
     q_raw, q_rel, generated, surviving = [], [], Counter(), Counter()
     for i, task in enumerate(tasks, 1):
-        m = measure(task, args.max_n, args.workers)
+        m = measure(task, args.max_n, args.workers, full_suite=args.full_suite)
         q = summarize(m)
         generated.update(op for op, _ in m.mutants)
         surviving.update(q["survivors"])
         if q["Q_raw"] is not None:
             q_raw.append(q["Q_raw"])
-        if q["Q_rel"] is not None:
+        if q.get("Q_rel") is not None:  # only with --full-suite
             q_rel.append(q["Q_rel"])
-        print(f"[{i:>3}/{len(tasks)}] {task.task_id}\n        n {q['n']}  k_cov {q['k_cov']}  k_full {q['k_full']}"
-              f"  Q_raw {q['Q_raw']}  Q_rel {q['Q_rel']}  survivors {dict(Counter(q['survivors']))}", flush=True)
+        numbers = (f"n {q['n']}  k_cov {q['k_cov']}  k_full {q['k_full']}  Q_raw {q['Q_raw']}  Q_rel {q['Q_rel']}"
+                   if args.full_suite else f"n {q['n']}  k_cov {q['k_cov']}  Q_raw {q['Q_raw']}")
+        print(f"[{i:>3}/{len(tasks)}] {task.task_id}\n        {numbers}  survivors {dict(Counter(q['survivors']))}",
+              flush=True)
         if q["error"]:
             print(f"        error: {q['error']}")
         alive = [(op, body) for (op, body), k in zip(m.mutants, m.killed_cov) if not k]
