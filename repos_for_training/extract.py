@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import statistics
+import shutil
 import subprocess
 import sys
 import time
@@ -183,9 +184,25 @@ def coverage_version() -> str:
     try:
         import coverage  # imported here so the other subcommands work without it
     except ImportError as e:
-        raise RuntimeError("coverage is not installed in this Python: activate the project venv "
-                           "(source .venv/bin/activate) or `uv pip install coverage`") from e
+        raise RuntimeError(f"coverage is not installed in this Python ({sys.executable}): activate the "
+                           f"project venv (source .venv/bin/activate) or run .venv/bin/python") from e
     return coverage.__version__
+
+
+def check_tools() -> None:
+    """Stop at once, before touching any repo, if a tool the pipeline itself needs is missing.
+
+    A missing tool is a problem with THIS environment, not with a repo: recorded per repo, it
+    would mark every repo of the corpus as done with the same error (it happened: 126 repos run
+    with the system Python, without coverage). The same lesson as corpus.py build and uv.
+
+    Raises:
+        RuntimeError: if coverage is not importable here, or git or uv is not on PATH.
+    """
+    coverage_version()
+    missing = [tool for tool in ("git", "uv") if shutil.which(tool) is None]
+    if missing:
+        raise RuntimeError(f"not found on PATH: {', '.join(missing)}")
 
 
 def install_coverage(paths: RepoPaths, version: str) -> None:
@@ -1153,8 +1170,10 @@ def load_parts(task: Task) -> tuple[str, str, str]:
 def evaluate_answer(task: Task, answer: str, timeout: int = 600) -> tuple[int | None, float]:
     """Put an answer in a task's hole, run the task's covering tests, restore the file.
 
-    This is the reward of the RL stage in its simplest form: exit code 0 means every covering
-    test passes with this answer.
+    Exit code 0 means every covering test passes with this answer. That is trustworthy for the
+    two answers `check` runs (the original code and `pass`), NOT for a model's answer: an answer
+    runs inside pytest, so `import os; os._exit(0)` ends it with exit code 0. The RL reward is
+    reward.score, which reads per-test results on a copy of the repo.
 
     Args:
         task (Task): the task.
@@ -1269,7 +1288,9 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     Raises:
         LookupError: if --repo names a repo not in data/repos.jsonl.
+        RuntimeError: if a tool is missing (check_tools); nothing is written then.
     """
+    check_tools()  # before anything is read or written: an environment problem is not a repo's
     tasks_path, stats_path = DATA / "tasks.jsonl", DATA / "extract_stats.jsonl"
     done = {(row["repo"], row["strategy"]) for row in read_jsonl(stats_path)}
     existing = read_jsonl(tasks_path)

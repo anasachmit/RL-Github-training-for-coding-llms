@@ -1,0 +1,51 @@
+# Model-specific settings. The Python files read them from here; none of them is hard-coded.
+# Switching to another model = editing this file (and adding its family to the tables below).
+
+model:
+  # Hugging Face id of the policy model. A base model: fill-in-the-middle prompts need one,
+  # and chat prompts work with it too.
+  name: Qwen/Qwen2.5-Coder-1.5B
+  # Key into the fim_tokens and stop_strings tables below.
+  family: qwen
+  # Hugging Face id of the tokenizer that measures prompt windows (all Qwen2.5-Coder sizes share
+  # one tokenizer, so the smallest repo is enough).
+  tokenizer: Qwen/Qwen2.5-Coder-0.5B
+
+prompt:
+  # The prompt formats prompts.sample_spec draws from: fim (the family's fill-in-the-middle
+  # tokens) and chat (an instruction and the file with a marker in the hole).
+  formats: [fim, chat]
+  # File context around the hole, prefix and suffix together, in tokens of the tokenizer above.
+  # The file's import lines are added on top and not counted.
+  window_tokens: 1500
+
+# Adapter table: the fill-in-the-middle tokens of each model family.
+fim_tokens:
+  qwen:
+    prefix: "<|fim_prefix|>"
+    suffix: "<|fim_suffix|>"
+    middle: "<|fim_middle|>"
+
+# Strings that end a completion: prompts.extract_body cuts a raw answer at the first one.
+stop_strings:
+  qwen: ["<|endoftext|>", "<|fim_pad|>", "<|file_sep|>", "<|repo_name|>", "<|im_end|>",
+         "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"]
+
+# How a chat prompt becomes the model's input text (prompts.model_input): {message} is replaced
+# by prompts.render's chat text. Qwen2.5's own template, with its default system message.
+chat_template:
+  qwen: "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n"
+
+# Sampling for the learnability pilot: kaggle/generate.ipynb reads this section (with
+# model.name and stop_strings above).
+generation:
+  n: 8                 # completions per prompt (one GRPO group)
+  temperature: 1.0
+  top_p: 1.0
+  # The longest target of the 544 pilot tasks is 488 tokens (p99 402): room for a chat reply's
+  # fence and a little prose. A completion cut at this limit is still scored.
+  max_tokens: 768
+  seed: 0
+  # vLLM's context length: the longest prompt plus max_tokens must fit (FIM prompts of the pilot
+  # are at most about 2 500 tokens; imports above the window are not counted in window_tokens).
+  max_model_len: 8192

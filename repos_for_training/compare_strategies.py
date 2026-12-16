@@ -239,9 +239,10 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
 
     try:
+        extract.check_tools()  # a missing tool must stop everything, not skip every repo one by one
         records = [extract.load_record(args.repo)] if args.repo else \
             [RepoRecord(**row) for row in read_jsonl(extract.DATA / "repos.jsonl")]
-    except LookupError as e:
+    except (LookupError, RuntimeError) as e:
         sys.exit(f"error: {e}")
     limits = extract.Limits(min_lines=args.min_lines, max_lines=args.max_lines, max_chars=args.max_chars)
     if args.fresh:

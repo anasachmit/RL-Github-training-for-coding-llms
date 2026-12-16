@@ -680,6 +680,8 @@ def toy_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     The toy repo has no work/envs/ venv, so its tests run with the Python running these tests,
     and install_coverage is disabled: it would otherwise install packages into THIS environment.
+    check_tools is disabled too: the toy pipeline never calls uv (only install_coverage does), so
+    the tests must not require uv on the machine running them. Its own test restores it.
     """
     toy_layout(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -687,7 +689,11 @@ def toy_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(extract, "repo_paths",
                         lambda name: dataclasses.replace(real_repo_paths(name), python=Path(sys.executable)))
     monkeypatch.setattr(extract, "install_coverage", lambda paths, version: None)
+    monkeypatch.setattr(extract, "check_tools", lambda: None)
     return tmp_path
+
+
+REAL_CHECK_TOOLS = extract.check_tools  # captured at import, before any fixture replaces it
 
 
 def run_args(**overrides: object) -> argparse.Namespace:
@@ -791,6 +797,25 @@ def test_cmd_run_records_a_broken_repo(toy_project: Path, monkeypatch: pytest.Mo
     assert row["error"] == "RuntimeError: the test suite exceeded 300s under coverage"
     assert read_jsonl(toy_project / "data" / "tasks.jsonl") == []
     assert "ERROR: RuntimeError" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("missing", ["coverage", "uv"])
+def test_cmd_run_stops_before_any_repo_when_a_tool_is_missing(
+        toy_project: Path, monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    # Regression: run with the system Python (no coverage) once marked all 126 repos of the corpus
+    # as done with the same error. A missing tool must stop the run and write nothing.
+    monkeypatch.setattr(extract, "check_tools", REAL_CHECK_TOOLS)  # undo the fixture's no-op
+    real_which = extract.shutil.which
+    monkeypatch.setattr(extract.shutil, "which",  # git and uv present unless this test removes one
+                        lambda tool: None if tool == missing else (real_which(tool) or f"/usr/bin/{tool}"))
+    if missing == "coverage":
+        def no_coverage() -> str:
+            raise RuntimeError("coverage is not installed in this Python")
+        monkeypatch.setattr(extract, "coverage_version", no_coverage)
+    with pytest.raises(RuntimeError, match=missing):
+        cmd_run(run_args())
+    assert not (toy_project / "data" / "extract_stats.jsonl").exists()
+    assert not (toy_project / "data" / "tasks.jsonl").exists()
 
 
 @needs_pytest_plugins
