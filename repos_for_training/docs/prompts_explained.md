@@ -3,7 +3,8 @@
 > Status: **P1 complete** (one step): config.yaml, the prompt specs, rendering, reading answers
 > back, the worked example and the quiz. Pilot step 3 added `model_slug`, `model_input` and the
 > `chat_template` and `generation` sections of config.yaml (for `make_prompts.py` and the Kaggle
-> notebook).
+> notebook). After the Kaggle trial: `model.kind` (a base model gets FIM prompts only), FIM
+> comments as the FIM variation, `prompts_slug`, and `cut_at_dedent` in `extract_body`.
 
 ## 1. Overview
 
@@ -21,12 +22,21 @@ along with the task. So the presentation is drawn per prompt from a small set:
 
 | field | choices |
 |---|---|
-| `format` | `fim`: the family's fill-in-the-middle tokens; `chat`: an instruction, the file with a marker in the hole, and "Write only the missing lines." |
-| `instruction_id` | 12 hand-written instructions: **0-7 for training, 8-11 held out** |
-| `marker_id` | `# TODO: implement`, `<MISSING CODE>` for training; `...` **held out** |
+| `format` | `fim`: the family's fill-in-the-middle tokens; `chat`: an instruction, the file with a marker in the hole, and "Write only the missing lines." Which ones depends on `model.kind` (below) |
+| `instruction_id` | chat: 12 hand-written instructions, **0-7 for training, 8-11 held out**; fim: one of 7 `FIM_COMMENTS`, a comment line just above the hole, **0-4 for training (0 = no comment), 5-6 held out** |
+| `marker_id` | chat: `# TODO: implement`, `<MISSING CODE>` for training; `...` **held out**; fim: unused (0) |
 | `window_tokens` | how much of the file is shown (config.yaml, default 1500) |
 
-The held-out instructions and marker are never drawn for training. Evaluating with them
+**Formats by model kind.** `config.yaml` says what the model is: `model.kind: base` or
+`instruct`. A **base** model gets **FIM prompts only**. On the Kaggle trial (Qwen2.5-Coder-1.5B
+base, 20 prompts, 8 completions each), the chat prompts gave junk: the model continued a fake
+conversation or copied the prompt back, 44 of 72 completions ran to `max_tokens`, and none was
+useful. Chat prompts are for **instruct** models, which follow a conversation. A base config that
+asks for chat is refused. The FIM variation is a short comment line just above the hole (or
+none): a base model reads it as part of the file, so it varies the prompt without asking the
+model to follow an instruction.
+
+The held-out instructions, comments and marker are never drawn for training. Evaluating with them
 measures how much the model relies on the training wording: if accuracy drops with an unseen
 instruction, the model learnt the prompt, not the task.
 
@@ -45,10 +55,11 @@ file.
                  prompt = render(task, spec, tokenizer)
                     load_parts --> prefix, suffix --> window (alternating lines, within window_tokens)
                     + the file's imports above the window, "# (lines omitted)" where lines are skipped
-                    fim:  <|fim_prefix|> before <|fim_suffix|> after <|fim_middle|>
+                    fim:  <|fim_prefix|> before [# comment] <|fim_suffix|> after <|fim_middle|>
                     chat: instruction + file with the marker in the hole + "Write only the missing lines."
                  G completions --> extract_body(raw, task, spec) for each
-                    stop strings --> fence --> whole function? --> repeated context --> prose
+                    stop strings --> fence (chat) --> whole function? --> repeated prefix
+                    --> dedent (the answer went on past the hole) --> repeated suffix --> prose
                     --> hole indentation --> body
                  --> reward.score(task, body)
 ```
@@ -58,8 +69,8 @@ file.
 ### `config.yaml`
 
 ```yaml
-model:   {name: Qwen/Qwen2.5-Coder-1.5B, family: qwen, tokenizer: Qwen/Qwen2.5-Coder-0.5B}
-prompt:  {formats: [fim, chat], window_tokens: 1500}
+model:   {name: Qwen/Qwen2.5-Coder-1.5B, kind: base, family: qwen, tokenizer: Qwen/Qwen2.5-Coder-0.5B}
+prompt:  {formats: {base: [fim], instruct: [chat]}, window_tokens: 1500}
 fim_tokens:   {qwen: {prefix: "<|fim_prefix|>", suffix: "<|fim_suffix|>", middle: "<|fim_middle|>"}}
 stop_strings: {qwen: ["<|endoftext|>", "<|fim_pad|>", "<|file_sep|>", ...]}
 chat_template: {qwen: "<|im_start|>system\n...<|im_end|>\n<|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n"}
@@ -120,7 +131,8 @@ FIM token counts as 1: it is a special token of the family).
 **Signature:** `sample_spec(task_id, step, pool="train", config=None) -> PromptSpec`
 
 **Logic:** `sha256(task_id, step, pool)`; three 8-byte slices of the digest choose the format (from
-`config.prompt.formats`), the instruction (from the pool's ids) and the marker (idem);
+`kind_formats(config)`: `prompt.formats[model.kind]`), then for chat the instruction and the
+marker (from `POOLS[pool]`), for fim the comment (from `FIM_POOLS[pool]`, marker 0);
 `window_tokens` from the config.
 
 **Why sha256 and not `random`:** the same `(task_id, step)` gives the same spec on every machine
@@ -130,9 +142,20 @@ and every rerun, with no random state to carry around. A training run can be rep
 other. If they saw different prompts, their reward differences would mix answer quality with
 prompt difficulty. The trainer calls `sample_spec` once per prompt and renders it once.
 
-**Tests:** `test_sample_spec_is_fixed_per_task_and_step`, `test_pools_never_mix` (400 draws per pool:
-training uses all of 0-7 and markers 0-1, never 8-11 or marker 2; held out uses only those),
-`test_sample_spec_follows_the_config_and_rejects_unknown_pools`.
+**Tests:** `test_sample_spec_is_fixed_per_task_and_step`, `test_a_base_model_gets_fim_prompts_only`
+(400 draws per pool: only `fim`; training uses all of comments 0-4, held out only 5-6),
+`test_chat_pools_never_mix_for_an_instruct_model` (training uses all of 0-7 and markers 0-1, never
+8-11 or marker 2; held out uses only those), `test_sample_spec_follows_the_config_and_rejects_unknown_pools`,
+`test_bad_kind_configs_are_refused` (chat for a base model, an unknown kind, a kind without formats).
+
+### `model_kind`, `kind_formats`, `fim_comment`
+
+- `model_kind(config)`: `model.kind`, `"base"` or `"instruct"` (anything else: `ValueError`).
+- `kind_formats(config)`: `prompt.formats[kind]`; `ValueError` if empty, or if a base model is
+  given `chat`.
+- `fim_comment(spec)`: the text of a FIM spec's comment, or `None` (comment 0, a chat spec, or an
+  id outside `FIM_COMMENTS`, as in FIM specs written before the comments existed, whose id meant
+  nothing).
 
 ### `import_ranges`, `window`, `file_context`
 
@@ -171,21 +194,31 @@ tokenizer, so the budget arithmetic is exact), `test_window_shows_the_whole_file
 **Logic:** refuse a test file (tests judge the answer and are never shown; B2 never makes holes in
 test files, so this is a guard); `extract.load_parts`; `file_context`; then:
 
-- `fim`: `<prefix token>` + before + `<suffix token>` + after + `<middle token>`. The model writes
-  the middle.
+- `fim`: `<prefix token>` + before + [comment line] + `<suffix token>` + after + `<middle token>`.
+  The comment line is `task.indent + "# " + FIM_COMMENTS[id]`, the last line before the hole
+  (none for comment 0). The model writes the middle.
 - `chat`: `INSTRUCTIONS[id]`, a blank line, ``File `path`:``, the file in a ```` ```python ```` block
   with `indent + MARKERS[id]` where the hole is, then `Write only the missing lines.` It is the
   **user message**: the trainer wraps it in the model's chat template, which belongs to the model
   and so to the tokenizer, not to this file.
 
-**Tests:** `test_render_fim`, `test_render_chat` (exact prompts with the real tokenizer),
+**Tests:** `test_render_fim`, `test_render_fim_with_a_comment_above_the_hole`, `test_render_chat`
+(exact prompts with the real tokenizer),
 `test_render_never_shows_a_test_file`, `test_render_rejects_an_unknown_format`.
 
-### `model_slug`, `model_input`
+### `model_slug`, `prompts_slug`, `model_input`
 
-**Purpose:** `model_slug(config=None)` names the model in file names: the part of `model.name`
+**Purpose:** `model_slug(config=None)` names a MODEL in file names: the part of `model.name`
 after the last `/`, with anything unusual replaced by `-` (`Qwen/Qwen2.5-Coder-1.5B` ->
-`Qwen2.5-Coder-1.5B`, hence `data/prompts_Qwen2.5-Coder-1.5B.jsonl`).
+`Qwen2.5-Coder-1.5B`). Completions, rollouts and summaries are per model.
+
+`prompts_slug(config=None)` names a PROMPTS file: the tokenizer's series (its repo name without
+the size suffix: `Qwen2.5-Coder-0.5B` -> `Qwen2.5-Coder`) and the model kind:
+`Qwen2.5-Coder-base`, hence `data/prompts_Qwen2.5-Coder-base.jsonl`. A prompt depends on the
+tokenizer (the window is counted in its tokens), the family (FIM tokens, chat template) and the
+kind (the formats), not on the model's size. Every Qwen2.5-Coder size shares one tokenizer, so the
+1.5B and the 3B base models sample from the same prompts file, and their results can be compared
+prompt by prompt.
 
 `model_input(task, spec, tokenizer, config=None) -> str` is the **exact text** the model receives.
 For `fim` it is `render`'s prompt. For `chat` it is the family's `chat_template` with
@@ -198,9 +231,9 @@ strings. The template is the model family's, so it goes in the adapter table.
 
 **Why `str.replace` and not `str.format`:** the message is code, full of `{` and `}`.
 
-**Tests:** `test_model_slug`, `test_model_input_wraps_only_chat_prompts` (the message is inside the
-template unchanged, braces included; a family without a template raises `KeyError`),
-`test_config_has_the_generation_settings`.
+**Tests:** `test_model_slug`, `test_prompts_slug_is_shared_by_every_size_of_a_series`,
+`test_model_input_wraps_only_chat_prompts` (the message is inside the template unchanged, braces
+included; a family without a template raises `KeyError`), `test_config_has_the_generation_settings`.
 
 ### `HoleContext`, `hole_context`
 
@@ -261,6 +294,42 @@ after the docstring (`function_body`) and with it otherwise (`function_body_no_d
 **Why parse:** the answer's docstring can differ from the file's (or be missing); line-by-line
 comparison would not find where the body starts, but the AST does.
 
+### `statement_starts`, `cut_at_dedent`
+
+**Purpose:** cut an answer where the hole ends, when the model went on writing.
+
+**The problem (Kaggle trial):** a base model in FIM often writes the hole, then keeps going: the
+next method (`@staticmethod`, `def ...`), a module-level comment, a new class. It invents this
+continuation, so it never repeats the real lines after the hole, and `cut_suffix_echo` does not
+fire. Completions stopped by `max_tokens` (20 of 88 FIM completions) end in the middle of that
+continuation, often inside a docstring. The whole text then does not parse (empty body), or
+`trim_prose` keeps the invented continuation instead of the answer.
+
+**The rule:** a hole is made of whole statements of one body, so no statement of it starts at a
+smaller indentation than its first line. The first statement less indented than the answer's
+first statement is where the answer left the hole. `cut_at_dedent` cuts there, and also drops the
+blank lines and less-indented comments just above the cut (a `# ---- helpers ----` belongs to
+what follows).
+
+**`statement_starts(lines)`:** the rows where a statement starts, from `tokenize`. Comment-only and
+continuation lines are not starts (a continuation may legally be less indented). Unlike
+`line_kinds`, it keeps the starts found before a tokenize error, so a text cut inside a string
+still gives them. A line dedented to a level never opened stops the tokenizer with an
+`IndentationError`: that line is a start too, and it is usually the cut point.
+
+**Effect on the trial's 88 FIM completions:**
+- 8 empty bodies became usable (6 cut at `max_tokens`, 2 stopped normally) and 12 bodies changed.
+- The rewards did not change: the 7 rewarded completions all stopped normally, and none of the 20
+  cut ones is right. Their hole is now cut correctly, but the code the model wrote for it is
+  wrong.
+- Three FIM completions still give no usable code, rightly: two run on for about 70 lines at the
+  hole's indentation and are cut in mid-statement (there is no end of the hole to find), and one
+  has a syntax error of its own.
+
+**Tests:** `test_statement_starts_survive_a_cut_text`, `test_cut_at_dedent` (the next function cut
+in its docstring; a module comment and a decorator; a continuation line that is not a dedent),
+`test_a_chat_answer_at_column_zero_is_not_cut`, `test_fim_answers_that_go_on_past_the_hole`.
+
 ### `drop_prefix_echo`, `cut_suffix_echo`, `strip_blank_edges`
 
 **`drop_prefix_echo`:** if the answer repeats the last lines before the hole (the signature, the
@@ -282,10 +351,14 @@ line.
 **Steps:**
 
 1. cut at the first stop string;
-2. if the text is not already code, keep the first fenced block (if any);
+2. for a **chat** answer that is not already code, keep the first fenced block (if any). A FIM
+   middle is code: a ```` ``` ```` in it belongs to a ramble (a docstring of an invented
+   function), and taking it would replace the answer;
 3. for a `function_body(_no_doc)` hole, if the answer is the whole function, keep its body;
-4. drop a repeated prefix, cut at a repeated suffix, drop blank edges;
-5. in chat, drop a first line that is the marker (the model kept it above its code);
+4. drop a repeated prefix, cut at the first dedent (`cut_at_dedent`), cut at a repeated suffix,
+   drop blank edges;
+5. drop a first line that repeats what the prompt showed above the hole: the marker (chat) or the
+   FIM comment (fim);
 6. if the result is not code, trim prose at both ends;
 7. still not code: return `""` (an answer that does not parse can only score 0);
 8. `shift_indent` to `task.indent`; end with the target's line ending (none at the end of a file
@@ -297,6 +370,7 @@ final line break; each through 10 answer shapes: FIM plain, with a stop token, w
 line break, with a leading blank line; chat fenced, fenced at the original indentation, never
 closed, prose around the fence, prose without a fence, marker kept),
 `test_whole_function_answers`, `test_repeated_context_is_removed`,
+`test_fim_answers_that_go_on_past_the_hole`, `test_a_repeated_fim_comment_is_dropped`,
 `test_unusable_answers_give_an_empty_body` (7 cases), `test_a_different_correct_answer_is_kept`,
 and `test_real_prompts` (marker `realtasks`: all 544 real tasks rendered in both formats, and
 each target read back exactly as a FIM answer and as a fenced chat answer).
@@ -378,9 +452,13 @@ through sha256: the trainer calls it once per prompt, and any recomputation give
 treats `\r` as text, so a blank CRLF line stops all dedenting. `shift_indent` uses `tokenize` to
 know which lines are inside strings, and ignores blank lines.
 
-**Q4.** A FIM answer contains `if "```" in reply:`. Why is it not mistaken for a markdown fence?
-**A4.** The answer parses as code, and fences are only looked for in answers that do not (a fence
-line is not Python). Even in a chat reply, a fence counts only at the start of a line.
+**Q4.** A FIM completion writes the hole, then an invented `def helper():` at column 0 whose
+docstring contains a ```` ```python ```` example and is cut by `max_tokens`. What does
+`extract_body` return, and why not the fenced example?
+**A4.** The hole's lines. Fences are only looked for in chat answers: a FIM middle is code, so a
+fence in it belongs to the ramble. `cut_at_dedent` then cuts at `def helper():`, the first
+statement less indented than the answer's first line, which is where the hole ended. The
+docstring cut in the middle no longer matters.
 
 **Q5.** The model answers a function-body hole with the whole function, with a docstring different
 from the file's. What comes out?

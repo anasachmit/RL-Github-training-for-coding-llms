@@ -10,14 +10,21 @@
         identical bodies of a task are scored once
   --> data/rollouts_<model>.jsonl  {"task_id", "i", "body", "reward", "oracle_agree",
                                     "finish_reason", "info"}
-  --> summary, printed and written to data/pilot_summary.json:
+  --> summary, printed and written to data/pilot_summary_<model>.json:
         p_hat per task (mean reward of its completions): distribution, share with 0 < p_hat < 1,
-          overall and by prompt format (fim / chat)
+          overall, by prompt format (fim / chat) and by hole size (n_target_lines 1-3, 4-7,
+          8-15, 16+; also within each format)
         false-positive rate P(oracle disagrees | reward = 1), on ORACLE-VALID tasks only (the
           oracle disagrees with `pass`, see oracle.validity): overall, by Q_raw quartile, by
           probe status (some probe passes, or none) and by prompt format; the excluded tasks
           are counted by reason
-        the share of completions cut at max_tokens (finish_reason "length")
+        the share of completions cut at max_tokens (finish_reason "length"), overall and by format
+        completions with no usable code (extract_body gave ""), by format and by finish_reason
+
+<model> comes from the completions file's name (completions_<model>.jsonl, written by the
+notebook for the model it actually ran): rollouts and summary of two models never overwrite
+each other. Several models can share one prompts file (prompts.prompts_slug) and the oracle's
+records (they do not depend on the model).
 
 Resumable: a task whose completions are all in the rollouts file is skipped; each task's rows
 are appended as soon as it is done; a task that fails is logged to data/debug/score_errors.jsonl
@@ -26,7 +33,8 @@ and retried on the next run.
 Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training):
 
   python3 score_completions.py --workers 8          # the files of config.yaml's model
-  python3 score_completions.py --summary-only
+  python3 score_completions.py --workers 8 --completions data/completions_Qwen2.5-Coder-3B.jsonl
+  python3 score_completions.py --summary-only --completions data/completions_Qwen2.5-Coder-3B.jsonl
 """
 
 from __future__ import annotations
@@ -50,19 +58,40 @@ from extract import DATA, append_jsonl_rows
 from oracle import task_of, usable
 from prompts import PromptSpec
 
-SUMMARY = DATA / "pilot_summary.json"
 ERRORS = DATA / "debug" / "score_errors.jsonl"
 OUTPUT_KEPT = 500  # characters of pytest's output kept per rollout (the reward keeps 2000)
 # p_hat histogram: (label, low, high), low < p_hat <= high; 0 and 1 have their own bins.
 P_HAT_BINS = (("0", -1.0, 0.0), ("(0, 0.25]", 0.0, 0.25), ("(0.25, 0.5]", 0.25, 0.5),
               ("(0.5, 0.75]", 0.5, 0.75), ("(0.75, 1)", 0.75, 0.999999), ("1", 0.999999, 1.0))
+# Hole size buckets: (label, fewest lines, most lines) of n_target_lines.
+SIZE_BUCKETS = (("1-3", 1, 3), ("4-7", 4, 7), ("8-15", 8, 15), ("16+", 16, 10 ** 9))
 
 
 def default_paths(config: dict | None = None) -> dict[str, Path]:
-    """The default files of the configured model: completions, prompts, rollouts."""
-    slug = prompts.model_slug(config)
-    return {"completions": DATA / f"completions_{slug}.jsonl", "prompts": DATA / f"prompts_{slug}.jsonl",
-            "rollouts": DATA / f"rollouts_{slug}.jsonl"}
+    """The default inputs: completions of config.yaml's model, and the prompts file of its series and kind."""
+    return {"completions": DATA / f"completions_{prompts.model_slug(config)}.jsonl",
+            "prompts": DATA / f"prompts_{prompts.prompts_slug(config)}.jsonl"}
+
+
+def completions_slug(completions: Path) -> str:
+    """The model name in a completions file's name: completions_<slug>.jsonl -> <slug> (else the stem)."""
+    stem = completions.stem
+    return stem[len("completions_"):] if stem.startswith("completions_") and len(stem) > len("completions_") else stem
+
+
+def output_paths(completions: Path) -> dict[str, Path]:
+    """The rollouts and summary files of a completions file, next to it, named after its model.
+
+    Args:
+        completions (Path): e.g. data/completions_Qwen2.5-Coder-3B.jsonl.
+
+    Returns:
+        dict[str, Path]: {"rollouts": data/rollouts_Qwen2.5-Coder-3B.jsonl,
+        "summary": data/pilot_summary_Qwen2.5-Coder-3B.json}.
+    """
+    slug = completions_slug(completions)
+    return {"rollouts": completions.parent / f"rollouts_{slug}.jsonl",
+            "summary": completions.parent / f"pilot_summary_{slug}.json"}
 
 
 # ---------------------------------------------------------------- scoring one task
@@ -265,6 +294,26 @@ def length_share(rows: list[dict]) -> dict:
     return {"n_known": len(known), "n_length": cut, "share_length": round(cut / len(known), 4) if known else None}
 
 
+def size_bucket(n_lines: int | None) -> str:
+    """The SIZE_BUCKETS label of a hole of n_lines lines ("unknown" if the size is not known)."""
+    if n_lines is None:
+        return "unknown"
+    return next((label for label, low, high in SIZE_BUCKETS if low <= n_lines <= high), "unknown")
+
+
+def empty_share(rows: list[dict]) -> dict:
+    """How many rollouts have no usable code (extract_body gave an empty body)."""
+    empty = sum(1 for r in rows if not r["body"])
+    return {"n": len(rows), "n_empty": empty, "share_empty": round(empty / len(rows), 4) if rows else None}
+
+
+def p_hat_by_size(tasks: list[str], p_hat: dict[str, float], size: dict[str, str]) -> dict[str, dict]:
+    """p_hat_stats of the given tasks, per hole size bucket (in SIZE_BUCKETS order, "unknown" last)."""
+    order = [label for label, _, _ in SIZE_BUCKETS] + ["unknown"]
+    return {label: p_hat_stats([p_hat[t] for t in tasks if size[t] == label])
+            for label in order if any(size[t] == label for t in tasks)}
+
+
 def quartile_label(q: float | None, bounds: tuple | None) -> str:
     """Which Q_raw quartile a task is in ("Q1" = the lowest Q_raw), from five_numbers bounds."""
     if q is None or bounds is None:
@@ -287,7 +336,9 @@ def summarize(rollouts: list[dict], exercises: dict[str, dict],
 
     Returns:
         dict: n_tasks, n_completions, mean_reward, empty_bodies, finish_reason (length_share),
-        p_hat (p_hat_stats, plus by_format), oracle_validity (n_valid, excluded tasks by reason,
+        no_usable_code (empty_share overall, by_format, by_finish_reason, by_format_and_finish_reason
+        as "fim / length"...), p_hat (p_hat_stats, by_size, and by_format: p_hat_stats,
+        length_share and by_size per format), oracle_validity (n_valid, excluded tasks by reason,
         rewarded completions left out), q_raw_quartile_bounds (over the valid tasks), and
         false_positives (overall, by_q_quartile, by_probe, by_format; valid tasks only).
     """
@@ -311,18 +362,29 @@ def summarize(rollouts: list[dict], exercises: dict[str, dict],
         status = "some probe passes" if any(v == 1.0 for v in probes.values()) else "no probe passes"
         groups["by_probe"].setdefault(status, []).append(r)
         groups["by_format"].setdefault(fmt[r["task_id"]], []).append(r)
+    size = {tid: size_bucket(exercises.get(tid, {}).get("n_target_lines")) for tid in by_task}
     by_format = {}
     for name in sorted(set(fmt.values())):
         tasks = [tid for tid in by_task if fmt[tid] == name]
         by_format[name] = {**p_hat_stats([p_hat[tid] for tid in tasks]),
-                           **length_share([r for tid in tasks for r in by_task[tid]])}
+                           **length_share([r for tid in tasks for r in by_task[tid]]),
+                           "by_size": p_hat_by_size(tasks, p_hat, size)}
+    finish = {id(r): r.get("finish_reason") or "unknown" for r in rollouts}
+    no_code: dict[str, dict[str, list[dict]]] = {"by_format": {}, "by_finish_reason": {}, "by_format_and_finish_reason": {}}
+    for r in rollouts:
+        no_code["by_format"].setdefault(fmt[r["task_id"]], []).append(r)
+        no_code["by_finish_reason"].setdefault(finish[id(r)], []).append(r)
+        no_code["by_format_and_finish_reason"].setdefault(f"{fmt[r['task_id']]} / {finish[id(r)]}", []).append(r)
     excluded = Counter(why for ok, why in verdict.values() if not ok)
     return {
         "n_tasks": len(by_task), "n_completions": len(rollouts),
         "mean_reward": round(sum(r["reward"] for r in rollouts) / len(rollouts), 4) if rollouts else None,
         "empty_bodies": sum(1 for r in rollouts if not r["body"]),
         "finish_reason": length_share(rollouts),
-        "p_hat": {**p_hat_stats(list(p_hat.values())), "by_format": by_format},
+        "no_usable_code": {"overall": empty_share(rollouts),
+                           **{k: {g: empty_share(v) for g, v in sorted(group.items())} for k, group in no_code.items()}},
+        "p_hat": {**p_hat_stats(list(p_hat.values())), "by_size": p_hat_by_size(list(by_task), p_hat, size),
+                  "by_format": by_format},
         "oracle_validity": {"n_valid": len(valid), "excluded": dict(excluded.most_common()),
                             "n_rewarded_excluded": sum(1 for r in rollouts
                                                        if r["reward"] == 1.0 and r["task_id"] not in valid)},
@@ -348,11 +410,21 @@ def summary_lines(s: dict) -> list[str]:
     lines.append("  p_hat histogram: " + ", ".join(f"{k}: {v}" for k, v in s["p_hat"]["histogram"].items()))
     lines.append(f"  0 < p_hat < 1 (learnable): {s['p_hat']['n_learnable']}/{s['n_tasks']} tasks "
                  f"({100 * s['p_hat']['share_learnable']:.1f} %)")
-    for name, f in s["p_hat"]["by_format"].items():
+    def p_line(label: str, f: dict) -> str:
+        """One p_hat line: tasks, median, learnable share."""
         median = f"{f['five_numbers'][2]:.2f}" if f["five_numbers"] else "n/a"
+        return (f"  {label:<20} {f['n_tasks']:>4} tasks  p_hat median {median}  learnable {f['n_learnable']}/"
+                f"{f['n_tasks']} ({100 * (f['share_learnable'] or 0):.1f} %)")
+
+    for label, f in s["p_hat"]["by_size"].items():
+        lines.append(p_line(f"lines {label}", f))
+    for name, f in s["p_hat"]["by_format"].items():
         length = "n/a" if f["share_length"] is None else f"{100 * f['share_length']:.1f} %"
-        lines.append(f"  {name}: {f['n_tasks']} tasks, p_hat median {median}, learnable {f['n_learnable']}/"
-                     f"{f['n_tasks']}, cut at max_tokens {length}")
+        lines.append(p_line(f"format {name}", f) + f"  cut at max_tokens {length}")
+        for label, g in f["by_size"].items():
+            lines.append(p_line(f"  {name}, lines {label}", g))
+    lines.append("  no usable code: " + ", ".join(
+        f"{k} {v['n_empty']}/{v['n']}" for k, v in s["no_usable_code"]["by_format_and_finish_reason"].items()))
     v = s["oracle_validity"]
     lines.append(f"  oracle valid (disagrees with `pass`): {v['n_valid']}/{s['n_tasks']} tasks; excluded: "
                  + (", ".join(f"{k} {why}" for why, k in v["excluded"].items()) or "none")
@@ -392,19 +464,23 @@ def main(argv: list[str] | None = None) -> None:
     """
     paths = default_paths()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--completions", default=str(paths["completions"]))
-    p.add_argument("--prompts", default=str(paths["prompts"]))
+    p.add_argument("--completions", default=str(paths["completions"]),
+                   help="completions_<model>.jsonl (default: config.yaml's model)")
+    p.add_argument("--prompts", default=str(paths["prompts"]), help="default data/prompts_<series>-<kind>.jsonl")
     p.add_argument("--exercises", default=str(DATA / "exercises.jsonl"))
     p.add_argument("--calls-dir", default=str(oracle.CALLS))
-    p.add_argument("--out", default=str(paths["rollouts"]), help="the rollouts file")
-    p.add_argument("--summary", default=str(SUMMARY), help="where the summary JSON goes")
+    p.add_argument("--out", default=None, help="the rollouts file (default rollouts_<model>.jsonl next to the completions)")
+    p.add_argument("--summary", default=None,
+                   help="the summary JSON (default pilot_summary_<model>.json next to the completions)")
     p.add_argument("--errors", default=str(ERRORS))
     p.add_argument("--workers", type=int, default=4, help="worker processes (default 4)")
     p.add_argument("--oracle", choices=("all", "rewarded"), default="all",
                    help="check every completion (default) or only those with reward 1")
     p.add_argument("--summary-only", action="store_true")
     args = p.parse_args(argv)
-    out = Path(args.out)
+    derived = output_paths(Path(args.completions))
+    out = Path(args.out) if args.out else derived["rollouts"]
+    summary_path = Path(args.summary) if args.summary else derived["summary"]
     exercises_path = Path(args.exercises)
     if not exercises_path.exists():
         sys.exit(f"error: {exercises_path.as_posix()} not found")
@@ -435,9 +511,9 @@ def main(argv: list[str] | None = None) -> None:
     prompts_file = Path(args.prompts)
     formats = ({r["task_id"]: r["spec"]["format"] for r in read_jsonl(prompts_file)} if prompts_file.exists() else {})
     summary = summarize(rollouts, exercises, validity, formats)
-    Path(args.summary).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.summary).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"\nsummary of {out.as_posix()} (also in {Path(args.summary).as_posix()}):")
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"\nsummary of {out.as_posix()} (also in {summary_path.as_posix()}):")
     for line in summary_lines(summary):
         print(line)
 

@@ -18,8 +18,8 @@ import pytest
 import oracle
 import score_completions
 from fake_completions import as_model_answer
-from score_completions import (group_completions, make_jobs, p_hat_histogram, quartile_label, rate, run, summarize,
-                               summary_lines)
+from score_completions import (completions_slug, group_completions, make_jobs, output_paths, p_hat_histogram,
+                               quartile_label, rate, run, size_bucket, summarize, summary_lines)
 from test_extract import MEAN_TARGET, MEAN_TASK
 from test_mutants import fresh, toy  # noqa: F401 - fixtures: empty caches, the toy repo with its data/
 from test_oracle import LOG_TASK
@@ -57,12 +57,26 @@ def pilot_files(root: Path) -> None:
                      "finish_reason": reason}
                     for i, (body, reason) in enumerate(((LOG_TASK.target, "stop"), ("    pass\n", "stop"),
                                                         (LOG_WRONG, "length")))]
-    write(root / "data" / "completions.jsonl", completions)
+    write(root / "data" / "completions_toy-model.jsonl", completions)
     oracle.record(MEAN_TASK)
     oracle.record(LOG_TASK)
 
 
-ARGS = ["--completions", "data/completions.jsonl", "--prompts", "data/prompts.jsonl", "--out", "data/rollouts.jsonl"]
+# The rollouts and the summary are named after the completions file: rollouts_toy-model.jsonl, ...
+ARGS = ["--completions", "data/completions_toy-model.jsonl", "--prompts", "data/prompts.jsonl"]
+ROLLOUTS, SUMMARY = Path("data") / "rollouts_toy-model.jsonl", Path("data") / "pilot_summary_toy-model.json"
+
+
+def test_output_names_come_from_the_completions_file() -> None:
+    assert completions_slug(Path("data/completions_Qwen2.5-Coder-3B.jsonl")) == "Qwen2.5-Coder-3B"
+    assert output_paths(Path("data/completions_Qwen2.5-Coder-3B.jsonl")) == {
+        "rollouts": Path("data/rollouts_Qwen2.5-Coder-3B.jsonl"), "summary": Path("data/pilot_summary_Qwen2.5-Coder-3B.json")}
+    assert completions_slug(Path("data/smoke/completions.jsonl")) == "completions"  # no model in the name
+
+
+def test_size_bucket() -> None:
+    assert [size_bucket(n) for n in (1, 3, 4, 7, 8, 15, 16, 40, None)] == [
+        "1-3", "1-3", "4-7", "4-7", "8-15", "8-15", "16+", "16+", "unknown"]
 
 
 # ---------------------------------------------------------------- pure parts
@@ -136,6 +150,17 @@ def test_summarize_and_summary_lines() -> None:
             "(1 rewarded completions left out)") in lines
     assert any(line.startswith("  overall") and "33.3 %" in line for line in lines)
     assert any(line.startswith("  format chat") and "50.0 %" in line for line in lines)
+    # Hole sizes: mean and other have 3 lines, log_call 3 too (toy_task of a 3-line body).
+    assert set(s["p_hat"]["by_size"]) == {"1-3"} and s["p_hat"]["by_size"]["1-3"]["n_tasks"] == 3
+    assert s["p_hat"]["by_format"]["chat"]["by_size"]["1-3"]["n_learnable"] == 0
+    # No usable code: log_call's third completion (empty body, cut at max_tokens).
+    assert s["no_usable_code"]["overall"] == {"n": 7, "n_empty": 1, "share_empty": 0.1429}
+    assert s["no_usable_code"]["by_format_and_finish_reason"]["chat / length"] == {"n": 1, "n_empty": 1,
+                                                                                   "share_empty": 1.0}
+    assert s["no_usable_code"]["by_finish_reason"]["unknown"]["n"] == 1  # "other" has no finish_reason
+    assert s["no_usable_code"]["by_format"]["fim"]["n_empty"] == 0
+    assert any(line.startswith("  lines 1-3") for line in lines)
+    assert any(line.startswith("  no usable code:") and "chat / length 1/1" in line for line in lines)
     assert summary_lines(summarize([], exercises)) == ["  (no rollout yet)"]
 
 
@@ -153,7 +178,7 @@ def test_main_scores_every_completion_with_reward_and_oracle(toy: Path, capsys: 
     score_completions.main([*ARGS, "--workers", "1"])
     out = capsys.readouterr().out
     assert "6 completions of 2 tasks: 6 to score now (2 tasks), 1 worker(s), oracle on all" in out
-    rows = {(r["task_id"], r["i"]): r for r in read(toy / "data" / "rollouts.jsonl")}
+    rows = {(r["task_id"], r["i"]): r for r in read(toy / ROLLOUTS)}
     mean = [rows[(MEAN_TASK.task_id, i)] for i in range(3)]
     log = [rows[(LOG_TASK.task_id, i)] for i in range(3)]
     assert [(r["reward"], r["oracle_agree"]) for r in mean] == [(1.0, True), (0.0, False), (0.0, False)]
@@ -163,7 +188,7 @@ def test_main_scores_every_completion_with_reward_and_oracle(toy: Path, capsys: 
     assert [r["finish_reason"] for r in log] == ["stop", "stop", "length"]
     assert mean[0]["body"] == MEAN_TARGET and mean[0]["info"]["reward"]["n_passed"] == 2
 
-    summary = json.loads((toy / "data" / "pilot_summary.json").read_text(encoding="utf-8"))
+    summary = json.loads((toy / SUMMARY).read_text(encoding="utf-8"))
     assert summary["p_hat"]["histogram"]["(0.25, 0.5]"] == 1 and summary["p_hat"]["histogram"]["1"] == 1
     assert summary["false_positives"]["overall"] == {"n_rewarded": 4, "n_with_verdict": 4, "n_disagree": 2,
                                                      "rate": 0.5}
@@ -185,7 +210,7 @@ def test_main_scores_every_completion_with_reward_and_oracle(toy: Path, capsys: 
 def test_oracle_only_on_rewarded_completions(toy: Path) -> None:
     pilot_files(toy)
     score_completions.main([*ARGS, "--workers", "1", "--oracle", "rewarded"])
-    rows = {(r["task_id"], r["i"]): r for r in read(toy / "data" / "rollouts.jsonl")}
+    rows = {(r["task_id"], r["i"]): r for r in read(toy / ROLLOUTS)}
     assert rows[(MEAN_TASK.task_id, 1)]["oracle_agree"] is None
     assert rows[(MEAN_TASK.task_id, 1)]["info"]["oracle"]["reason"] == "not checked (reward 0)"
     assert rows[(LOG_TASK.task_id, 1)]["oracle_agree"] is False
@@ -208,7 +233,7 @@ def test_missing_inputs(toy: Path) -> None:
     with pytest.raises(SystemExit, match="exercises.jsonl not found"):
         score_completions.main(ARGS)
     write(toy / "data" / "exercises.jsonl", EXERCISES)
-    with pytest.raises(SystemExit, match="completions.jsonl not found"):
+    with pytest.raises(SystemExit, match="completions_toy-model.jsonl not found"):
         score_completions.main(ARGS)
 
 
@@ -216,7 +241,7 @@ def test_missing_inputs(toy: Path) -> None:
 @pytest.mark.skipif(os.name == "nt", reason="needs the fork start method (Linux/WSL)")
 def test_worker_pool_gives_the_same_rollouts(toy: Path) -> None:
     pilot_files(toy)
-    completions = group_completions(read(toy / "data" / "completions.jsonl"))
+    completions = group_completions(read(toy / "data" / "completions_toy-model.jsonl"))
     specs = {MEAN_TASK.task_id: FIM, LOG_TASK.task_id: CHAT}
     jobs, _ = make_jobs(completions, specs, {e["task_id"]: e for e in EXERCISES}, set())
     calls = Path("data") / "calls"

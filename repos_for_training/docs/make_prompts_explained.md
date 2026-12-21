@@ -1,7 +1,9 @@
 # make_prompts.py explained (and kaggle/generate.ipynb)
 
 > Status: **pilot step 3a complete**: the prompts file, the Kaggle sampling notebook, the worked
-> example and the quiz.
+> example and the quiz. After the Kaggle trial: FIM prompts only for a base model, the prompts
+> file named per tokenizer series and kind (shared by every model size), and the notebook's
+> `MODEL_NAME`, stop-token and memory fixes.
 
 ## 1. Overview
 
@@ -14,9 +16,9 @@ Sampling needs a GPU (Kaggle), and scoring needs the repos (WSL). The pilot is s
 GPU side **depends on nothing in the repos**:
 
 ```
- WSL:    make_prompts.py        exercises --> data/prompts_<model>.jsonl   (reads work/repos)
- Kaggle: kaggle/generate.ipynb  prompts + config.yaml --> completions_<model>.jsonl   (vLLM, no repo)
- WSL:    score_completions.py   completions --> rewards, oracle verdicts, p_hat, false positives
+ WSL:    make_prompts.py        exercises --> data/prompts_<series>-<kind>.jsonl   (reads work/repos)
+ Kaggle: kaggle/generate.ipynb  prompts + config.yaml (+ MODEL_NAME) --> completions_<model>.jsonl
+ WSL:    score_completions.py   completions_<model> --> rollouts_<model>, pilot_summary_<model>
 ```
 
 **Inputs:** `data/exercises.jsonl` (or a task file), `work/repos/<id>/` (read only), `config.yaml`,
@@ -29,7 +31,8 @@ low-`Q_raw` ones are rendered too, because the pilot compares the false-positive
 `Q_raw` quartiles and probe status. Exercises that failed in `exercises.py` are not in the file
 at all (they are in `data/debug/exercises_errors.jsonl`).
 
-**Output:** `data/prompts_<model>.jsonl`, one line per exercise without an error:
+**Output:** `data/prompts_<series>-<kind>.jsonl` (`data/prompts_Qwen2.5-Coder-base.jsonl` for the
+current config), one line per exercise without an error:
 
 ```json
 {"task_id": "toy__minicalc:minicalc/stats.py:mean@L3",
@@ -38,7 +41,18 @@ at all (they are in `data/debug/exercises_errors.jsonl`).
  "n_prompt_tokens": 61}
 ```
 
-`<model>` is `prompts.model_slug()`: `Qwen2.5-Coder-1.5B` for the current config.
+**One file for every size of a series.** The name comes from `prompts.prompts_slug()`: the
+tokenizer's series and the model kind, not one model. A prompt depends on the tokenizer (its
+window is counted in tokens), the family (FIM tokens) and the kind (FIM only for a base model),
+not on the model's size. Qwen2.5-Coder 0.5B, 1.5B, 3B and 7B share one tokenizer, so the 1.5B and
+the 3B base models sample from the same file. The notebook's `MODEL_NAME` chooses which one, and
+names the completions after it. The two runs then answer exactly the same prompts.
+
+**FIM only for a base model.** `sample_spec` draws formats from `prompt.formats[model.kind]`. On
+the Kaggle trial, the chat prompts made the 1.5B base model continue a fake conversation or copy
+the prompt back (44 of 72 chat completions ran to `max_tokens`), so a base model now gets FIM
+prompts only. The variation within FIM is a comment line just above the hole, or none
+(`prompts.FIM_COMMENTS`).
 
 **Data flow:**
 
@@ -55,7 +69,7 @@ at all (they are in `data/debug/exercises_errors.jsonl`).
 
 ### `prompts_path`
 
-`prompts_path(config=None) -> data/prompts_<model>.jsonl`, the default output (and
+`prompts_path(config=None) -> data/prompts_<series>-<kind>.jsonl`, the default output (and
 `score_completions.py`'s default input).
 
 ### `select`
@@ -81,17 +95,18 @@ repos, not the first repos of the file.
 1. `task_of(row)`: the `Task` fields of the exercise line.
 2. `sample_spec(task_id, step, pool)`: step 0 and the training pool. One presentation per task,
    the one training step 0 would use.
-3. `model_input`: the FIM prompt, or the chat message wrapped in the family's chat template.
+3. `model_input`: the FIM prompt (with the spec's comment line, if any), or for an instruct model
+   the chat message wrapped in the family's chat template.
 4. Count the prompt's tokens.
 
 A test file (`render` refuses it) or a checkout that no longer matches the task is skipped and
 counted.
 
-**Why the step-0 spec:** the pilot asks "how hard is this task as training will show it?". Each
-task gets one format: about half the prompts are FIM and half chat, which also shows whether the
-base model does better in one of them.
+**Why the step-0 spec:** the pilot asks "how hard is this task as training will show it?". For a
+base model every prompt is FIM; the comment line varies (none for about a fifth of the tasks).
 
-**Tests:** `test_make_rows_renders_with_the_step_0_spec`, `test_make_rows_skips_test_files_and_moved_checkouts`.
+**Tests:** `test_make_rows_renders_with_the_step_0_spec` (all FIM for the base config),
+`test_make_rows_skips_test_files_and_moved_checkouts`.
 
 ### `write_jsonl_atomic`, `summary_lines`, `main`
 
@@ -101,21 +116,25 @@ base model does better in one of them.
   count, the formats, the median and maximum prompt length, and the skipped exercises: those with
   an error (counted over the whole file), test files, and moved checkouts.
 
-**A trial on Kaggle first:** `--limit 20 --out data/prompts_Qwen2.5-Coder-1.5B-first20.jsonl`
-renders the first 20 exercises in sha256 order into a separately named file. The notebook names
-its output after the prompts file (`completions_Qwen2.5-Coder-1.5B-first20.jsonl`), so the trial
-and the full run never mix.
+**A trial on Kaggle first:** `--limit 20 --out data/prompts_Qwen2.5-Coder-base-first20.jsonl` renders
+the first 20 exercises in sha256 order into a separately named file. The notebook names its
+output after the model it runs (`completions_Qwen2.5-Coder-1.5B.jsonl`), not after the prompts
+file: rename a trial's output (e.g. `completions_Qwen2.5-Coder-1.5B-first20.jsonl`) before the full
+run writes the same name, and score it under that name.
 
-**Tests:** `test_write_jsonl_atomic_replaces_the_whole_file`, `test_summary_lines`,
+**Tests:** `test_prompts_path_names_the_tokenizer_series_and_kind`,
+`test_write_jsonl_atomic_replaces_the_whole_file`, `test_summary_lines`,
 `test_main_writes_the_prompts_file` (a probe-fooled, low-`Q_raw` exercise is rendered, the one with
 an error is left out and counted; `--limit 1`), `test_main_needs_the_exercises`.
 
 ### `kaggle/generate.ipynb`
 
 **Purpose:** sample `n` completions per prompt with vLLM on a Kaggle GPU. It is self-contained:
-it installs vLLM, finds its two input files under `/kaggle/input`, reads everything
-model-specific from `config.yaml`, and writes
-`/kaggle/working/completions_<model>.jsonl`, one line per completion:
+it installs vLLM, finds its two input files anywhere under `/kaggle/input` (Kaggle mounts a
+dataset at e.g. `/kaggle/input/datasets/<user>/<slug>/`), reads everything model-specific from
+`config.yaml`, and writes `/kaggle/working/completions_<model>.jsonl`, one line per completion.
+`<model>` is the model actually run: `MODEL_NAME` in the settings cell (default: `model.name` of
+`config.yaml`), turned into a name by `prompts.model_slug`'s rule.
 
 ```json
 {"task_id": "...", "i": 3, "text": "    if not xs:\n        raise ...", "finish_reason": "stop"}
@@ -125,11 +144,13 @@ model-specific from `config.yaml`, and writes
 
 1. How to upload, run and download (markdown).
 2. `pip install vllm pyyaml`.
-3. Find `config.yaml` and `prompts_*.jsonl` in the input dataset; read `generation`, the model
-   name and the stop strings. If the dataset holds several prompts files (a trial and the full
-   one), `PROMPTS_NAME` chooses; otherwise the cell stops with a message.
+3. Settings: `MODEL_NAME`, `PROMPTS_NAME`, `GPUS`. Find `config.yaml` and `prompts_*.jsonl` with
+   a recursive glob under `/kaggle/input`; stop with a message unless there is exactly one of each
+   (`PROMPTS_NAME` chooses among several prompts files). Read `generation` and the stop strings.
 4. `LLM(model, dtype="half", max_model_len, seed, tensor_parallel_size=GPUS,
-   enable_prefix_caching=True)` and the `SamplingParams`.
+   enable_prefix_caching=True)` and the `SamplingParams`. **Run it once per session**: a second
+   engine does not free the first and runs out of GPU memory. To change models, restart the
+   kernel; if the GPU is still full after a restart, `!pkill -9 -f EngineCore`.
 5. Sample, 64 prompts per call, appending each chunk's lines to the output.
 6. Count the completions, the finish reasons and the lengths.
 
@@ -140,7 +161,8 @@ model-specific from `config.yaml`, and writes
 | `dtype="half"` | the T4 has no bfloat16 |
 | GPU T4, not P100 | vLLM needs compute capability 7.0+ |
 | prefix caching | the 8 completions of a prompt share its prefill |
-| stop strings also as token ids, `skip_special_tokens=False` | the stops are special tokens; detokenized output drops them unless kept |
+| stop strings that are special tokens go to `stop_token_ids`, only the others to `stop` | recent vLLM accepts at most 4 stop strings (the trial failed with the 8 of config.yaml, all special tokens); a token id stops at the token itself |
+| `skip_special_tokens=False` | special tokens stay in the text, and `extract_body` cuts at them too |
 | prompts longer than `max_model_len - max_tokens` skipped and counted | vLLM would fail the whole call |
 | append per chunk, skip done tasks | a session that stops keeps what it sampled; re-running the cells resumes |
 | `finish_reason` kept | `length` means the answer was cut at `max_tokens` |
@@ -149,7 +171,8 @@ model-specific from `config.yaml`, and writes
 valid JSON, ASCII, that every code cell compiles (shell lines removed), and that every
 `generation[...]` key it reads exists in `config.yaml`.
 
-**Tests:** `test_the_notebook_is_valid_and_its_code_compiles`, `test_the_notebook_reads_settings_that_config_yaml_has`.
+**Tests:** `test_the_notebook_is_valid_and_its_code_compiles`, `test_the_notebook_reads_settings_that_config_yaml_has`,
+`test_the_notebook_names_its_output_after_the_model_it_runs`, `test_the_notebook_passes_special_tokens_as_token_ids`.
 
 ## 3. Worked example (toy repo `minicalc`)
 
@@ -160,10 +183,11 @@ python3 make_prompts.py --out data/p.jsonl
 ```
 
 1. **Select:** both, in sha256 order.
-2. **Specs:** `sample_spec(task_id, 0, "train")` gives each task a format, an instruction among
-   0-7 and a marker among the first two.
-3. **Render:** for a `fim` spec, the prompt is the file before the hole between `<|fim_prefix|>`
-   and `<|fim_suffix|>`, the file after it, then `<|fim_middle|>`. For a `chat` spec, it is
+2. **Specs:** `sample_spec(task_id, 0, "train")` gives each task the format `fim` (base model) and
+   a comment among 0-4 (0 = none).
+3. **Render:** the prompt is `<|fim_prefix|>`, the file before the hole, the comment line (for
+   comment 2: `    # Fill in the missing code.`), `<|fim_suffix|>`, the file after it, then
+   `<|fim_middle|>`. With an instruct model (`kind: instruct`), a `chat` spec would give
    ```
    <|im_start|>system
    You are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>
@@ -182,8 +206,8 @@ python3 make_prompts.py --out data/p.jsonl
    Write only the missing lines.<|im_end|>
    <|im_start|>assistant
    ```
-4. **Output:** `2 prompts for Qwen/Qwen2.5-Coder-1.5B -> data/p.jsonl`, then the formats and the
-   prompt lengths.
+4. **Output:** `2 prompts for Qwen2.5-Coder-base models (config: Qwen/Qwen2.5-Coder-1.5B, base: fim)
+   -> data/p.jsonl`, then the formats and the prompt lengths.
 
 On the 20-task smoke run, see the pilot report for the counts.
 
@@ -201,13 +225,16 @@ nothing to do with the model.
 
 **Q3.** Why does each prompt store its `spec`?
 **A3.** `score_completions.py` needs it to read the answers back: `extract_body` looks for a
-fence in chat replies, drops a repeated marker line only in chat, and uses the hole's context. The
-spec says which format and marker the model saw.
+fence only in chat replies, drops a repeated marker line (chat) or comment line (fim), and uses the
+hole's context. The spec says which format, marker or comment the model saw. The summary also
+reports results per format.
 
-**Q4.** Why `skip_special_tokens=False` in the notebook?
-**A4.** The stop strings (`<|endoftext|>`, `<|im_end|>`, `<|file_sep|>`, ...) are special tokens.
-With the default `True`, they are removed from the decoded text, so a stop string could never
-match it. The notebook also passes them as `stop_token_ids`.
+**Q4.** config.yaml lists 8 stop strings and vLLM refuses more than 4. How does the notebook stop
+on all 8?
+**A4.** They are all special tokens of the family (`<|endoftext|>`, `<|fim_pad|>`, `<|file_sep|>`,
+...), so each is a single token id: the notebook passes them as `stop_token_ids`, which has no such
+limit, and only strings that are not tokens go to `stop` (none here). It keeps special tokens in
+the text (`skip_special_tokens=False`), and `extract_body` cuts at them as well.
 
 **Q5.** A prompt has 7 600 tokens. What happens to it on Kaggle with the current config?
 **A5.** `max_model_len - max_tokens = 8192 - 768 = 7424`, so it is skipped and counted as too
