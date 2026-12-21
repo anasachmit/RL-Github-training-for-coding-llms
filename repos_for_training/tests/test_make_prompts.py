@@ -41,8 +41,9 @@ def exercise(task: object, k_cov: int | None = 3) -> dict:
     return {**task.to_dict(), "probes": {"return_none": 0.0}, "quality": {"k_cov": k_cov, "Q_raw": 0.5}}
 
 
-def test_prompts_path_names_the_model() -> None:
-    assert prompts_path() == Path("data") / "prompts_Qwen2.5-Coder-1.5B.jsonl"
+def test_prompts_path_names_the_tokenizer_series_and_kind() -> None:
+    # One file for every base model of the series: the 1.5B and the 3B read the same prompts.
+    assert prompts_path() == Path("data") / "prompts_Qwen2.5-Coder-base.jsonl"
 
 
 def test_select_keeps_usable_exercises_once_in_sha256_order() -> None:
@@ -61,6 +62,7 @@ def test_make_rows_renders_with_the_step_0_spec(toy: Path) -> None:
     config = load_config()
     rows, skipped = make_rows([exercise(MEAN_TASK), exercise(CLAMP_TASK)], WordTokenizer(), config)
     assert skipped == Counter()
+    assert {row["spec"]["format"] for row in rows} == {"fim"}  # a base model: FIM prompts only
     for row, task in zip(rows, (MEAN_TASK, CLAMP_TASK)):
         spec = sample_spec(task.task_id, 0, "train", config)
         assert row["task_id"] == task.task_id and row["spec"] == dataclasses.asdict(spec)
@@ -103,11 +105,11 @@ def test_main_writes_the_prompts_file(toy: Path, monkeypatch: pytest.MonkeyPatch
     make_prompts.main(["--out", "data/all.jsonl"])
     out = capsys.readouterr().out
     # A probe-fooled, low-Q_raw exercise is rendered; only the one with an error is left out.
-    assert "2 prompts for Qwen/Qwen2.5-Coder-1.5B -> data/all.jsonl" in out
+    assert "2 prompts for Qwen2.5-Coder-base models (config: Qwen/Qwen2.5-Coder-1.5B, base: fim) -> data/all.jsonl" in out
     assert "skipped 1 x exercises with an error (the original code fails in the sandbox), whole file" in out
     make_prompts.main(["--out", "data/p.jsonl", "--limit", "1"])
     out = capsys.readouterr().out
-    assert "1 prompts for Qwen/Qwen2.5-Coder-1.5B -> data/p.jsonl" in out
+    assert "1 prompts for Qwen2.5-Coder-base models" in out and "-> data/p.jsonl" in out
     [row] = [json.loads(line) for line in (toy / "data" / "p.jsonl").read_text(encoding="utf-8").splitlines()]
     assert row["task_id"] == select([exercise(MEAN_TASK), exercise(CLAMP_TASK)], 1)[0]["task_id"]
 
@@ -144,3 +146,19 @@ def test_the_notebook_reads_settings_that_config_yaml_has() -> None:
         assert key in config["generation"], key
     assert 'config["model"]["name"]' in code and 'config["stop_strings"]' in code
     assert 'f"completions_{slug}.jsonl"' in code and '/prompts_*.jsonl"' in code  # the names the scripts use
+
+
+def test_the_notebook_names_its_output_after_the_model_it_runs() -> None:
+    code = "\n".join(notebook_code())
+    assert "MODEL_NAME = None" in code and 'model_name = MODEL_NAME or config["model"]["name"]' in code
+    assert 'slug = re.sub(r"[^A-Za-z0-9._-]", "-", model_name.rsplit("/", 1)[-1])' in code  # prompts.model_slug's rule
+    assert '"/kaggle/input/**/config.yaml", recursive=True' in code  # nested dataset folders
+
+
+def test_the_notebook_passes_special_tokens_as_token_ids() -> None:
+    code = "\n".join(notebook_code())
+    assert "stop_token_ids=stop_ids" in code and "stop=stop_text or None" in code
+    assert "stop_text = [s for s in stops if s not in vocab]" in code and "len(stop_text) > 4" in code
+    markdown = "".join("".join(c["source"]) for c in json.loads(NOTEBOOK.read_text())["cells"]
+                       if c["cell_type"] == "markdown")
+    assert "Never run the `LLM(...)` cell twice" in markdown and "!pkill -9 -f EngineCore" in markdown

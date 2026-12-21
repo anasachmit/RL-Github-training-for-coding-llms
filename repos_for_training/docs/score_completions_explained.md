@@ -2,7 +2,9 @@
 
 > Status: **pilot step 3c complete**: rollouts, the summary, the worked example and the quiz.
 > Then: the false-positive rate only on oracle-valid tasks, breakdowns by prompt format, and the
-> share of completions cut at `max_tokens`.
+> share of completions cut at `max_tokens`. After the Kaggle trial: output files named after the
+> completions' model (several models never overwrite each other), `p_hat` by hole size, and "no
+> usable code" by format and finish reason.
 
 ## 1. Overview
 
@@ -22,8 +24,19 @@ The Kaggle notebook returns raw completions. `score_completions.py` turns each o
   low quartiles and where a probe passes, and they could be used to filter tasks.
 - **By prompt format** (`fim` / `chat`, from the prompts file): `p_hat` and the learnable share,
   to see whether the base model does better with one presentation.
+- **By hole size** (`n_target_lines` in 1-3, 4-7, 8-15, 16+, overall and within each format):
+  `p_hat` and the learnable share. On the trial, only small holes were ever solved.
 - **Cut completions**: the share with `finish_reason == "length"` (cut at `max_tokens`), overall
   and per format. A high share means `max_tokens` is too small or the model rambles.
+- **No usable code**: completions `extract_body` could not turn into a body, by format, by finish
+  reason, and by both (`fim / length`, ...).
+
+**One run per model.** The notebook names its output after the model it ran
+(`completions_Qwen2.5-Coder-3B.jsonl`). `--completions` takes that file, and the rollouts and the
+summary are named after it, next to it (`rollouts_Qwen2.5-Coder-3B.jsonl`,
+`pilot_summary_Qwen2.5-Coder-3B.json`). Two models scored on the same tasks never overwrite each
+other. They share the prompts file (same tokenizer series) and the oracle's records (which do not
+depend on the model).
 
 **Inputs:**
 
@@ -39,7 +52,7 @@ The Kaggle notebook returns raw completions. `score_completions.py` turns each o
 | file | content |
 |---|---|
 | `data/rollouts_<model>.jsonl` | one line per completion: `task_id`, `i`, `body`, `reward`, `oracle_agree` (True / False / None), `finish_reason`, `info` |
-| `data/pilot_summary.json` | the summary (below) |
+| `data/pilot_summary_<model>.json` | the summary (below) |
 | `data/debug/score_errors.jsonl` | tasks that failed (retried next run) |
 
 `info = {"reward": reward.score's info (pytest output cut to 500 characters),
@@ -56,21 +69,27 @@ The Kaggle notebook returns raw completions. `score_completions.py` turns each o
                                            oracle.check (all, or only reward 1)
              --> as each task finishes: its rollouts appended + a progress line
  rollouts + exercises + oracle.validity of each task's record + formats (prompts file)
-          --> summarize --> printed + data/pilot_summary.json
+          --> summarize --> printed + data/pilot_summary_<model>.json
 ```
 
 ## 2. Function by function
 
 ### Module constants
 
-`SUMMARY = data/pilot_summary.json`, `ERRORS = data/debug/score_errors.jsonl`, `OUTPUT_KEPT = 500`
+`ERRORS = data/debug/score_errors.jsonl`, `OUTPUT_KEPT = 500`
 (characters of pytest output kept per rollout), `P_HAT_BINS` (`0`, `(0, 0.25]`, `(0.25, 0.5]`,
-`(0.5, 0.75]`, `(0.75, 1)`, `1`).
+`(0.5, 0.75]`, `(0.75, 1)`, `1`), `SIZE_BUCKETS` (`1-3`, `4-7`, `8-15`, `16+` lines).
 
-### `default_paths`
+### `default_paths`, `completions_slug`, `output_paths`
 
-The files of the configured model: `completions_<model>.jsonl`, `prompts_<model>.jsonl`,
-`rollouts_<model>.jsonl` in `data/`, with `<model>` = `prompts.model_slug()`.
+- `default_paths()`: the default inputs: `data/completions_<model>.jsonl` for config.yaml's model
+  (`prompts.model_slug`) and `data/prompts_<series>-<kind>.jsonl` (`prompts.prompts_slug`).
+- `completions_slug(path)`: the model in a completions file's name, `completions_<slug>.jsonl` ->
+  `<slug>` (a name without the prefix gives its stem).
+- `output_paths(path)`: `rollouts_<slug>.jsonl` and `pilot_summary_<slug>.json`, in the folder of
+  the completions file. `--out` and `--summary` still override them.
+
+**Tests:** `test_output_names_come_from_the_completions_file`.
 
 ### `compact` and `score_task`
 
@@ -120,7 +139,7 @@ work are pure Python, and each worker waits on its own pytest and replay process
 `test_a_failing_task_is_logged_and_retried`, `test_worker_pool_gives_the_same_rollouts` (Linux:
 2 workers give the same rollouts as 1).
 
-### `p_hat_histogram`, `p_hat_stats`, `length_share`, `rate`, `quartile_label`, `summarize`, `summary_lines`
+### `p_hat_histogram`, `p_hat_stats`, `length_share`, `size_bucket`, `empty_share`, `p_hat_by_size`, `rate`, `quartile_label`, `summarize`, `summary_lines`
 
 **`summarize(rollouts, exercises, validity=None, formats=None)` returns:**
 
@@ -130,7 +149,9 @@ work are pure Python, and each worker waits on its own pytest and replay process
 | `empty_bodies` | completions `extract_body` found no usable code in (reward 0, through a parse failure or an empty hole) |
 | `finish_reason` | `length_share`: `n_known` (completions with a finish reason), `n_length`, `share_length` |
 | `p_hat` | `p_hat_stats`: `five_numbers`, `histogram`, `n_learnable` (`0 < p_hat < 1`), `share_learnable` |
-| `p_hat.by_format` | the same per prompt format, plus that format's `length_share` |
+| `p_hat.by_size` | `p_hat_stats` per hole size bucket (`size_bucket` of the exercise's `n_target_lines`) |
+| `p_hat.by_format` | the same per prompt format, plus that format's `length_share` and its own `by_size` |
+| `no_usable_code` | `empty_share` (`n`, `n_empty`, `share_empty`) overall, `by_format`, `by_finish_reason` (`unknown` when the completions had none) and `by_format_and_finish_reason` (keys like `fim / length`) |
 | `oracle_validity` | `n_valid`, `excluded` (tasks per reason), `n_rewarded_excluded` (reward-1 completions left out) |
 | `q_raw_quartile_bounds` | five numbers of `Q_raw` over the **valid** tasks |
 | `false_positives.overall` | `rate` of the reward-1 completions of valid tasks |
@@ -154,23 +175,25 @@ holds about a quarter of the tasks the rate is computed on.
 usable was recorded). Counting it as "agrees" would lower the rate artificially, and as
 "disagrees" would raise it. `n_rewarded - n_with_verdict` shows how much the oracle cannot see.
 
-**Tests:** `test_p_hat_histogram`, `test_rate`, `test_quartile_label`, `test_summarize_and_summary_lines`
-(an excluded task's disagreement is not counted; the format and cut-completion breakdowns),
+**Tests:** `test_p_hat_histogram`, `test_rate`, `test_quartile_label`, `test_size_bucket`,
+`test_summarize_and_summary_lines` (an excluded task's disagreement is not counted; the format,
+size, cut-completion and no-usable-code breakdowns),
 `test_without_records_every_task_counts_as_not_recorded`.
 
 ### `main`
 
 ```
-python3 score_completions.py [--completions ...] [--prompts ...] [--exercises data/exercises.jsonl]
-                             [--calls-dir data/calls] [--out data/rollouts_<model>.jsonl]
-                             [--summary data/pilot_summary.json] [--errors ...]
+python3 score_completions.py [--completions data/completions_<model>.jsonl]
+                             [--prompts data/prompts_<series>-<kind>.jsonl] [--exercises data/exercises.jsonl]
+                             [--calls-dir data/calls] [--out (default: rollouts_<model>.jsonl)]
+                             [--summary (default: pilot_summary_<model>.json)] [--errors ...]
                              [--workers 4] [--oracle all|rewarded] [--summary-only]
 ```
 
 It scores what is not done yet, then prints the summary of the **whole** rollouts file and writes
 it to `--summary`.
 
-**Tests:** `test_main_scores_every_completion_with_reward_and_oracle` (and resuming),
+**Tests:** `test_main_scores_every_completion_with_reward_and_oracle` (the derived file names, and resuming),
 `test_oracle_only_on_rewarded_completions`, `test_missing_inputs`.
 
 ## 3. Worked example (toy repo `minicalc`)

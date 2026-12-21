@@ -19,9 +19,10 @@ import prompts
 from corpus import read_jsonl
 from extract import Task
 from holes import split_lines
-from prompts import (CHAT_CLOSING, INSTRUCTIONS, MARKERS, OMITTED, POOLS, PromptSpec, count_tokens, extract_body,
-                     family_entry, file_context, line_kinds, load_config, model_input, model_slug, render,
-                     sample_spec, shift_indent)
+from prompts import (CHAT_CLOSING, FIM_COMMENTS, FIM_POOLS, INSTRUCTIONS, MARKERS, OMITTED, POOLS, PromptSpec,
+                     count_tokens, cut_at_dedent, extract_body, family_entry, file_context, kind_formats, line_kinds,
+                     load_config, model_input, model_slug, prompts_slug, render, sample_spec, shift_indent,
+                     statement_starts)
 from test_extract import MEAN_TARGET, MEAN_TASK, STATS, make_minicalc
 from test_probes import BOUNDS, CLAMP_TARGET, CLAMP_TASK
 
@@ -125,22 +126,57 @@ def test_sample_spec_is_fixed_per_task_and_step() -> None:
     assert len({sample_spec("t", step) for step in range(50)}) > 1  # it varies with the step
 
 
-def test_pools_never_mix() -> None:
+def kind_config(kind: str, formats: list[str], window: int = 1500) -> dict:
+    """A minimal config for sample_spec: a model kind and its formats."""
+    return {"model": {"kind": kind}, "prompt": {"formats": {kind: formats}, "window_tokens": window}}
+
+
+def test_a_base_model_gets_fim_prompts_only() -> None:
+    assert load_config()["model"]["kind"] == "base" and kind_formats(load_config()) == ["fim"]
     train = [sample_spec(f"task{i}", step) for i in range(40) for step in range(10)]
     heldout = [sample_spec(f"task{i}", step, "heldout") for i in range(40) for step in range(10)]
+    assert {s.format for s in train + heldout} == {"fim"} and {s.marker_id for s in train} == {0}
+    assert {s.instruction_id for s in train} == set(FIM_POOLS["train"])  # every training comment, "none" included
+    assert {s.instruction_id for s in heldout} == set(FIM_POOLS["heldout"])
+    assert set(FIM_POOLS["train"]).isdisjoint(FIM_POOLS["heldout"]) and FIM_COMMENTS[0] is None
+
+
+def test_chat_pools_never_mix_for_an_instruct_model() -> None:
+    config = kind_config("instruct", ["chat"])
+    train = [sample_spec(f"task{i}", step, config=config) for i in range(40) for step in range(10)]
+    heldout = [sample_spec(f"task{i}", step, "heldout", config) for i in range(40) for step in range(10)]
     assert {s.instruction_id for s in train} == set(range(8))     # every training instruction is used
     assert {s.marker_id for s in train} == {0, 1}
     assert {s.instruction_id for s in heldout} == set(range(8, 12))
     assert {s.marker_id for s in heldout} == {2}
     assert set(POOLS["train"][0]).isdisjoint(POOLS["heldout"][0])
-    assert {s.format for s in train} == {"fim", "chat"} and {s.window_tokens for s in train} == {1500}
+    assert {s.format for s in train} == {"chat"} and {s.window_tokens for s in train} == {1500}
 
 
 def test_sample_spec_follows_the_config_and_rejects_unknown_pools() -> None:
-    config = {"prompt": {"formats": ["chat"], "window_tokens": 800}}
-    assert {(s.format, s.window_tokens) for s in (sample_spec("t", i, config=config) for i in range(20))} == {("chat", 800)}
+    config = kind_config("instruct", ["fim", "chat"], window=800)
+    assert {(s.format, s.window_tokens) for s in (sample_spec("t", i, config=config) for i in range(40))} == {
+        ("fim", 800), ("chat", 800)}
     with pytest.raises(ValueError, match="pool must be one of"):
         sample_spec("t", 0, "test")
+
+
+@pytest.mark.parametrize(("config", "message"), [
+    (kind_config("base", ["fim", "chat"]), "chat prompts are for instruct models"),
+    (kind_config("chatty", ["chat"]), "model.kind must be one of"),
+    ({"model": {"kind": "base"}, "prompt": {"formats": {"instruct": ["chat"]}}}, "no formats for kind 'base'"),
+])
+def test_bad_kind_configs_are_refused(config: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        sample_spec("t", 0, config=config)
+
+
+def test_prompts_slug_is_shared_by_every_size_of_a_series() -> None:
+    assert prompts_slug() == "Qwen2.5-Coder-base"
+    for tokenizer in ("Qwen/Qwen2.5-Coder-0.5B", "Qwen/Qwen2.5-Coder-1.5B", "Qwen/Qwen2.5-Coder-3B"):
+        config = {"model": {"kind": "base", "tokenizer": tokenizer}}
+        assert prompts_slug(config) == "Qwen2.5-Coder-base"
+    assert prompts_slug({"model": {"kind": "instruct", "tokenizer": "org/Coder-7B"}}) == "Coder-instruct"
 
 
 # ---------------------------------------------------------------- render
@@ -180,6 +216,14 @@ def test_render_fim(toy: Path, tokenizer: object) -> None:
     lines = split_lines(STATS)  # the hole is lines 3-5; the whole file fits the window
     assert prompt == "<|fim_prefix|>" + "".join(lines[:2]) + "<|fim_suffix|>" + "".join(lines[5:]) + "<|fim_middle|>"
     assert MEAN_TARGET not in prompt
+
+
+def test_render_fim_with_a_comment_above_the_hole(toy: Path, tokenizer: object) -> None:
+    prompt = render(MEAN_TASK, PromptSpec("fim", 2, 0, 1500), tokenizer)
+    lines = split_lines(STATS)
+    assert prompt == ("<|fim_prefix|>" + "".join(lines[:2]) + "    # Fill in the missing code.\n" + "<|fim_suffix|>"
+                      + "".join(lines[5:]) + "<|fim_middle|>")
+    assert render(MEAN_TASK, PromptSpec("fim", 0, 0, 1500), tokenizer) == render(MEAN_TASK, FIM, tokenizer)
 
 
 def test_render_chat(toy: Path, tokenizer: object) -> None:
@@ -293,6 +337,47 @@ def test_repeated_context_is_removed(toy: Path) -> None:
                                  "```python\n# TODO: implement\n```", "def mean(xs):\n"])
 def test_unusable_answers_give_an_empty_body(toy: Path, raw: str) -> None:
     assert extract_body(raw, MEAN_TASK, CHAT[0]) == ""
+
+
+def test_statement_starts_survive_a_cut_text() -> None:
+    assert statement_starts(["    x = (1,\n", "  2)\n", "    # c\n", "    return x\n"]) == [0, 3]
+    assert statement_starts(["        a = 1\n", '        s = """cut\n']) == [0, 1]   # an open string
+    assert statement_starts(["        a = 1\n", "    @dec\n", "    def g():\n"]) == [0, 1]  # dedent to an unknown level
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    # The model goes on with the next function (dedented), cut by max_tokens inside its docstring.
+    (MEAN_TARGET + '\ndef median(xs):\n    """Return the', MEAN_TARGET),
+    # A module comment and a decorator after the hole: both belong to what follows.
+    (MEAN_TARGET + "\n\n# ---- helpers ----\n@cache\ndef other():\n    pass\n", MEAN_TARGET),
+    # A continuation line less indented than the code is not a dedent.
+    ("    total = (sum(xs) +\n  0)\n    return total / len(xs)\n", "    total = (sum(xs) +\n  0)\n    return total / len(xs)\n"),
+])
+def test_cut_at_dedent(raw: str, expected: str) -> None:
+    assert "".join(cut_at_dedent(split_lines(raw))) == expected
+
+
+def test_a_chat_answer_at_column_zero_is_not_cut() -> None:
+    lines = split_lines(DEDENTED[MEAN_TASK.task_id] + "def helper():\n    pass\n")
+    assert cut_at_dedent(lines) == lines
+
+
+def test_fim_answers_that_go_on_past_the_hole(toy: Path) -> None:
+    rambles = [
+        MEAN_TARGET + '\ndef median(xs):\n    """Middle value.\n    Long docstring cut by max_tokens',
+        MEAN_TARGET + "\n# Section\n@staticmethod\ndef helper(\n",  # dedent to a level never opened
+        # A fence inside the ramble: a FIM middle is code, the fence is not the answer.
+        MEAN_TARGET + '\ndef other():\n    """Example:\n    ```python\n    x = 1\n    ```\n',
+    ]
+    for raw in rambles:
+        assert extract_body(raw, MEAN_TASK, FIM) == MEAN_TARGET, raw
+
+
+def test_a_repeated_fim_comment_is_dropped(toy: Path) -> None:
+    spec = PromptSpec("fim", 2, 0, 1500)  # "# Fill in the missing code." above the hole
+    assert extract_body("    # Fill in the missing code.\n" + MEAN_TARGET, MEAN_TASK, spec) == MEAN_TARGET
+    old = PromptSpec("fim", 7, 1, 1500)  # a FIM spec from before the comments: id 7 means nothing
+    assert extract_body(MEAN_TARGET, MEAN_TASK, old) == MEAN_TARGET
 
 
 def test_a_different_correct_answer_is_kept(toy: Path) -> None:

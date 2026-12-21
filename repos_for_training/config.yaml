@@ -2,19 +2,26 @@
 # Switching to another model = editing this file (and adding its family to the tables below).
 
 model:
-  # Hugging Face id of the policy model. A base model: fill-in-the-middle prompts need one,
-  # and chat prompts work with it too.
+  # Hugging Face id of the policy model. kaggle/generate.ipynb can sample another model of the
+  # same tokenizer series (MODEL_NAME, e.g. Qwen/Qwen2.5-Coder-3B) from the same prompts file.
   name: Qwen/Qwen2.5-Coder-1.5B
+  # base: fill-in-the-middle prompts only (a base model given a chat prompt continues the
+  # conversation or copies the prompt back); instruct: chat prompts. See prompt.formats below.
+  kind: base
   # Key into the fim_tokens and stop_strings tables below.
   family: qwen
   # Hugging Face id of the tokenizer that measures prompt windows (all Qwen2.5-Coder sizes share
-  # one tokenizer, so the smallest repo is enough).
+  # one tokenizer, so the smallest repo is enough). It also names the prompts file
+  # (prompts.prompts_slug: data/prompts_Qwen2.5-Coder-base.jsonl), shared by every size.
   tokenizer: Qwen/Qwen2.5-Coder-0.5B
 
 prompt:
-  # The prompt formats prompts.sample_spec draws from: fim (the family's fill-in-the-middle
-  # tokens) and chat (an instruction and the file with a marker in the hole).
-  formats: [fim, chat]
+  # The prompt formats prompts.sample_spec draws from, per model kind: fim (the family's
+  # fill-in-the-middle tokens, with an optional comment line above the hole) and chat (an
+  # instruction and the file with a marker in the hole). chat is refused for a base model.
+  formats:
+    base: [fim]
+    instruct: [chat]
   # File context around the hole, prefix and suffix together, in tokens of the tokenizer above.
   # The file's import lines are added on top and not counted.
   window_tokens: 1500

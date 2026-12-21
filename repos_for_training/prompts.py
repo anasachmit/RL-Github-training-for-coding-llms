@@ -7,8 +7,14 @@ presentation of each prompt is drawn from a small set of variations:
     format          "fim": the model family's fill-in-the-middle tokens around the hole;
                     "chat": an instruction, the file with a marker where the hole is, and
                     "Write only the missing lines."
-    instruction_id  one of 12 hand-written instructions: 0-7 for training, 8-11 held out
-    marker_id       "# TODO: implement" and "<MISSING CODE>" for training, "..." held out
+                    Which formats are drawn depends on config.yaml's model.kind: a BASE model
+                    gets FIM only (it does not follow instructions: given a chat prompt, a base
+                    model continues a fake conversation); chat is for INSTRUCT models.
+    instruction_id  chat: one of 12 hand-written instructions (0-7 training, 8-11 held out);
+                    fim: one of FIM_COMMENTS, a comment line put just above the hole, or none
+                    (0-4 training, 0 = no comment; 5-6 held out)
+    marker_id       chat: "# TODO: implement" and "<MISSING CODE>" for training, "..." held out;
+                    fim: unused (0)
     window_tokens   how much of the file is shown around the hole (config.yaml)
 
   sample_spec(task_id, step, pool)  -> PromptSpec   fixed by sha256: one spec per GRPO group
@@ -16,9 +22,12 @@ presentation of each prompt is drawn from a small set of variations:
   model_input(task, spec, tokenizer)-> str          the exact text sent to the model (chat: wrapped
                                                     in the family's chat template)
   extract_body(raw, task, spec)     -> str          the answer as the hole's lines, or ""
+  model_slug(), prompts_slug()      -> str          names for files: per model, and per tokenizer
+                                                    series and kind (prompts are shared by every
+                                                    size of a series: same tokenizer, same text)
 
-The held-out instructions and marker are never drawn for training: evaluating on them measures
-how much the model depends on the training wording.
+The held-out instructions, comments and marker are never drawn for training: evaluating on them
+measures how much the model depends on the training wording.
 
 Everything that depends on the model (its name, family, tokenizer, FIM tokens, stop strings,
 token budgets) is read from config.yaml, next to this file.
@@ -60,8 +69,21 @@ INSTRUCTIONS = (
     "Fill the gap in the code below.",
 )
 MARKERS = ("# TODO: implement", "<MISSING CODE>", "...")
-# pool -> (instruction ids, marker ids). The two pools never share an id.
+# Chat: pool -> (instruction ids, marker ids). The two pools never share an id.
 POOLS = {"train": (tuple(range(0, 8)), (0, 1)), "heldout": (tuple(range(8, 12)), (2,))}
+# FIM: a comment line just above the hole, or none. Short and code-like: a base model reads it as
+# a comment of the file, not as an instruction to obey.
+FIM_COMMENTS = (
+    None,                                  # 0-4: training (0: no comment at all)
+    "Implement the missing lines.",
+    "Fill in the missing code.",
+    "TODO: implement",
+    "Complete the implementation.",
+    "Finish the implementation here.",     # 5-6: held out
+    "Write the missing code.",
+)
+FIM_POOLS = {"train": (0, 1, 2, 3, 4), "heldout": (5, 6)}
+KINDS = ("base", "instruct")
 CHAT_CLOSING = "Write only the missing lines."
 OMITTED = "# (lines omitted)\n"  # where the shown file skips lines (not "...": a marker)
 ECHO_LINES = 8                    # prefix lines compared when looking for a repeated context
@@ -74,8 +96,8 @@ class PromptSpec:
 
     Attributes:
         format (str): "fim" or "chat".
-        instruction_id (int): index into INSTRUCTIONS (chat only).
-        marker_id (int): index into MARKERS (chat only).
+        instruction_id (int): chat: index into INSTRUCTIONS; fim: index into FIM_COMMENTS.
+        marker_id (int): index into MARKERS (chat only; 0 for fim).
         window_tokens (int): tokens of file context around the hole.
     """
     format: str
@@ -155,6 +177,52 @@ def model_slug(config: dict | None = None) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", name.rsplit("/", 1)[-1])
 
 
+def prompts_slug(config: dict | None = None) -> str:
+    """The name of a prompts file: the tokenizer's series and the model kind, e.g. "Qwen2.5-Coder-base".
+
+    A prompt depends on the tokenizer (the window is measured in its tokens), the family (FIM
+    tokens, chat template) and the kind (which formats). Every size of a series shares its
+    tokenizer, so Qwen2.5-Coder-1.5B and -3B (base) read the same prompts file.
+
+    Args:
+        config (dict | None): the config; None = load_config().
+
+    Returns:
+        str: the tokenizer's repo name without its size suffix ("-0.5B"), then "-" and the kind.
+    """
+    config = config or load_config()
+    series = re.sub(r"-\d+(?:\.\d+)?[BbMm]$", "", config["model"]["tokenizer"].rsplit("/", 1)[-1])
+    return re.sub(r"[^A-Za-z0-9._-]", "-", f"{series}-{model_kind(config)}")
+
+
+def model_kind(config: dict) -> str:
+    """The configured model kind, "base" or "instruct".
+
+    Raises:
+        ValueError: on any other value.
+    """
+    kind = config["model"].get("kind")
+    if kind not in KINDS:
+        raise ValueError(f"config.yaml: model.kind must be one of {KINDS}, not {kind!r}")
+    return kind
+
+
+def kind_formats(config: dict) -> list[str]:
+    """The prompt formats of the configured model kind (config.yaml prompt.formats).
+
+    Raises:
+        ValueError: if the kind has no formats, or a base model is given chat prompts (a base model
+            does not follow a conversation: it continues it, or copies the prompt back).
+    """
+    kind = model_kind(config)
+    formats = list(config["prompt"]["formats"].get(kind) or [])
+    if not formats:
+        raise ValueError(f"config.yaml: prompt.formats has no formats for kind {kind!r}")
+    if kind == "base" and "chat" in formats:
+        raise ValueError("config.yaml: chat prompts are for instruct models; a base model gets fim only")
+    return formats
+
+
 def count_tokens(tokenizer: object, text: str) -> int:
     """The number of tokens of a text.
 
@@ -186,10 +254,12 @@ def sample_spec(task_id: str, step: int, pool: str = "train", config: dict | Non
         config (dict | None): the config; None = load_config().
 
     Returns:
-        PromptSpec: format drawn from config prompt.formats, window from prompt.window_tokens.
+        PromptSpec: format drawn from the formats of the model kind (kind_formats); for chat an
+        instruction and a marker of the pool, for fim a comment of the pool (FIM_POOLS); window
+        from prompt.window_tokens.
 
     Raises:
-        ValueError: on an unknown pool.
+        ValueError: on an unknown pool or model kind (see kind_formats).
     """
     if pool not in POOLS:
         raise ValueError(f"pool must be one of {sorted(POOLS)}, not {pool!r}")
@@ -197,12 +267,27 @@ def sample_spec(task_id: str, step: int, pool: str = "train", config: dict | Non
     digest = hashlib.sha256(f"{task_id}\n{step}\n{pool}".encode("utf-8")).digest()
     # Three independent numbers from three different slices of the digest.
     numbers = [int.from_bytes(digest[i:i + 8], "big") for i in (0, 8, 16)]
+    formats = kind_formats(config)
+    fmt = formats[numbers[0] % len(formats)]
+    if fmt == "fim":
+        comments = FIM_POOLS[pool]
+        return PromptSpec(format="fim", instruction_id=comments[numbers[1] % len(comments)], marker_id=0,
+                          window_tokens=int(config["prompt"]["window_tokens"]))
     instructions, markers = POOLS[pool]
-    formats = config["prompt"]["formats"]
-    return PromptSpec(format=formats[numbers[0] % len(formats)],
-                      instruction_id=instructions[numbers[1] % len(instructions)],
+    return PromptSpec(format=fmt, instruction_id=instructions[numbers[1] % len(instructions)],
                       marker_id=markers[numbers[2] % len(markers)],
                       window_tokens=int(config["prompt"]["window_tokens"]))
+
+
+def fim_comment(spec: PromptSpec) -> str | None:
+    """The text of a FIM spec's comment line, or None (no comment, or not a FIM spec).
+
+    An instruction_id outside FIM_COMMENTS (a FIM spec written before the comments existed, whose
+    id meant nothing) also gives None.
+    """
+    if spec.format != "fim" or not 0 <= spec.instruction_id < len(FIM_COMMENTS):
+        return None
+    return FIM_COMMENTS[spec.instruction_id]
 
 
 # ---------------------------------------------------------------- rendering
@@ -293,8 +378,10 @@ def render(task: Task, spec: PromptSpec, tokenizer: object, config: dict | None 
         config (dict | None): the config; None = load_config().
 
     Returns:
-        str: for "fim", the whole prompt: <prefix token> before <suffix token> after <middle token>;
-        for "chat", the user message (the trainer wraps it in the model's chat template).
+        str: for "fim", the whole prompt: <prefix token> before [comment line] <suffix token> after
+        <middle token>, the comment line being the spec's FIM_COMMENTS entry at the hole's
+        indentation (none for comment 0); for "chat", the user message (model_input wraps it in
+        the family's chat template).
 
     Raises:
         ValueError: if the task's file is a test file (tests are what judge the answer: they are
@@ -307,7 +394,10 @@ def render(task: Task, spec: PromptSpec, tokenizer: object, config: dict | None 
     before, after = file_context(prefix, target, suffix, tokenizer, spec.window_tokens)
     if spec.format == "fim":
         tokens = family_entry(config, "fim_tokens")
-        return f"{tokens['prefix']}{before}{tokens['suffix']}{after}{tokens['middle']}"
+        # The comment sits at the hole's indentation, as the last line before it: what follows it
+        # in the file is exactly what the model writes.
+        comment = "" if (text := fim_comment(spec)) is None else f"{task.indent}# {text}\n"
+        return f"{tokens['prefix']}{before}{comment}{tokens['suffix']}{after}{tokens['middle']}"
     if spec.format == "chat":
         if after and not after.endswith("\n"):
             after += "\n"  # the closing fence must start its own line
@@ -620,6 +710,72 @@ def cut_suffix_echo(lines: list[str], after: tuple[str, ...]) -> list[str]:
     return lines
 
 
+def statement_starts(lines: list[str]) -> list[int]:
+    """The rows (0-based) where a statement starts, as far as the text tokenizes.
+
+    Unlike line_kinds, a text cut in the middle (an open string or bracket, the usual end of a
+    completion stopped at max_tokens) still gives the starts found before the cut. A line dedented
+    to a level that was never opened stops the tokenizer with an IndentationError: that line starts
+    a statement too, and it is typically where an answer leaves the hole.
+
+    Args:
+        lines (list[str]): source lines, with their line endings.
+
+    Returns:
+        list[int]: rows in increasing order; comment-only lines and continuation lines are not starts.
+    """
+    starts, new_statement = [], True
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO("".join(lines)).readline):
+            if tok.type in (tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.COMMENT, tokenize.ENDMARKER):
+                continue
+            if tok.type == tokenize.NEWLINE:
+                new_statement = True
+                continue
+            if new_statement:
+                starts.append(tok.start[0] - 1)
+                new_statement = False
+    except IndentationError as e:
+        if e.lineno and (not starts or e.lineno - 1 > starts[-1]):
+            starts.append(e.lineno - 1)
+    except (tokenize.TokenError, SyntaxError):
+        pass  # cut inside a string or bracket: the starts before it stand
+    return starts
+
+
+def cut_at_dedent(lines: list[str]) -> list[str]:
+    """Cut the answer at its first statement less indented than its first statement.
+
+    A hole is made of whole statements of one body: no line of it starts a statement at a smaller
+    indentation than its first line. A completion that goes on after the hole (a base model in FIM
+    writes the next method, a decorator, a module-level comment, a new class...) does so at a
+    smaller indentation, so that is where the hole ended. Blank lines and comments less indented
+    than the answer, just before the cut, belong to what follows and go too.
+
+    Args:
+        lines (list[str]): the answer.
+
+    Returns:
+        list[str]: the lines before the dedent, or all of them if there is none.
+    """
+    starts = statement_starts(lines)
+    if not starts:
+        return lines
+
+    def width(line: str) -> int:
+        """The width of a line's indentation (tabs to multiples of 8, as Python counts them)."""
+        return len(leading_whitespace(line).expandtabs(8))
+
+    base = width(lines[starts[0]])
+    cut = next((row for row in starts[1:] if width(lines[row]) < base), None)
+    if cut is None:
+        return lines
+    kept = lines[:cut]
+    while kept and (not kept[-1].strip() or (kept[-1].lstrip().startswith("#") and width(kept[-1]) < base)):
+        kept.pop()
+    return kept
+
+
 def strip_blank_edges(lines: list[str]) -> list[str]:
     """The lines without the blank lines at the start and at the end."""
     filled = [i for i, line in enumerate(lines) if line.strip()]
@@ -629,11 +785,14 @@ def strip_blank_edges(lines: list[str]) -> list[str]:
 def extract_body(raw: str, task: Task, spec: PromptSpec, config: dict | None = None) -> str:
     """Turn a model's raw answer into the hole's lines, ready for reward.score.
 
-    Steps: cut at the first stop string; keep the first ``` fenced block if there is one; for a
-    function-body hole, if the answer is the whole function, keep its body; drop a repeated
-    prefix and what comes before it; cut at a repeated suffix; drop a leading marker line and
-    blank edges; if what is left is not code, trim prose lines at both ends; then move the
-    code to the hole's indentation (task.indent).
+    Steps: cut at the first stop string; for a chat answer that is not plain code, keep the first
+    ``` fenced block if there is one (a FIM middle is code: a fence in it belongs to a ramble);
+    for a function-body hole, if the answer is the whole function, keep its body; drop a repeated
+    prefix and what comes before it; cut at the first statement less indented than the answer's
+    first (cut_at_dedent: the answer went on past the hole); cut at a repeated suffix; drop a
+    leading marker line (chat) or comment line (fim) the prompt showed, and blank edges; if what
+    is left is not code, trim prose lines at both ends; then move the code to the hole's
+    indentation (task.indent).
 
     Args:
         raw (str): the model's output (for fim, the middle; for chat, the whole reply).
@@ -653,16 +812,18 @@ def extract_body(raw: str, task: Task, spec: PromptSpec, config: dict | None = N
     context = hole_context(task)
     text = cut_at_stop(raw, family_entry(config, "stop_strings"))
     lines = split_lines(text)
-    if not is_body(lines):  # plain code has no fence (a ``` line is not Python): look for one
+    if spec.format == "chat" and not is_body(lines):  # plain code has no fence (``` is not Python)
         block = fenced_block(text)
         lines = lines if block is None else split_lines(block)
     if context.function and task.strategy in FUNCTION_STRATEGIES:
         body = whole_function_body(lines, context.function, context.skip_docstring)
         lines = body if body is not None else lines
-    lines = cut_suffix_echo(drop_prefix_echo(lines, context.before), context.after)
+    lines = cut_suffix_echo(cut_at_dedent(drop_prefix_echo(lines, context.before)), context.after)
     lines = strip_blank_edges(lines)
-    if lines and lines[0].strip() == MARKERS[spec.marker_id] and spec.format == "chat":
-        lines = strip_blank_edges(lines[1:])  # the marker kept above the answer
+    shown = (MARKERS[spec.marker_id] if spec.format == "chat"
+             else None if (comment := fim_comment(spec)) is None else f"# {comment}")
+    if lines and shown is not None and lines[0].strip() == shown:
+        lines = strip_blank_edges(lines[1:])  # the marker (chat) or comment (fim) repeated above the answer
     if lines and not is_body(lines):
         lines = strip_blank_edges(trim_prose(lines))
     if not is_body(lines):

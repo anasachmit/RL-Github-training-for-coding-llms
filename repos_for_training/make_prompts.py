@@ -5,20 +5,24 @@
                            quality: exercises a probe fools and low-Q_raw ones are rendered too, the
                            pilot compares them. Sha256 order of the ids, --limit
                        --> spec   = prompts.sample_spec(task_id, step=0, pool="train")
+                                    (config.yaml model.kind: base -> fim only, with or without a
+                                    comment line above the hole; instruct -> chat)
                        --> prompt = prompts.model_input(task, spec, tokenizer)
                                     (fim: the FIM prompt; chat: the message in the chat template)
-                       --> data/prompts_<model>.jsonl
+                       --> data/prompts_<series>-<kind>.jsonl, e.g. prompts_Qwen2.5-Coder-base.jsonl
                              {"task_id", "spec": {format, instruction_id, marker_id, window_tokens},
                               "prompt", "n_prompt_tokens"}
 
 The sampling notebook (kaggle/generate.ipynb) needs only this file and config.yaml: everything
 that reads the repos happens here, and score_completions.py reads the specs back to extract the
-answers. <model> is the part of config.yaml's model.name after the last "/".
+answers. The file is named after the tokenizer's series and the model kind (prompts.prompts_slug),
+not after one model: every size of a series shares its tokenizer, so Qwen2.5-Coder-1.5B and -3B
+(both base) sample from the same file, and their completions can be compared prompt by prompt.
 
 Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training):
 
   python3 make_prompts.py                     # every exercise without an error
-  python3 make_prompts.py --limit 20 --out data/prompts_Qwen2.5-Coder-1.5B-first20.jsonl   # a trial
+  python3 make_prompts.py --limit 20 --out data/prompts_Qwen2.5-Coder-base-first20.jsonl   # a trial
 """
 
 from __future__ import annotations
@@ -40,8 +44,8 @@ from oracle import task_of, usable
 
 
 def prompts_path(config: dict | None = None) -> Path:
-    """The default output: data/prompts_<model>.jsonl (see prompts.model_slug)."""
-    return DATA / f"prompts_{prompts.model_slug(config)}.jsonl"
+    """The default output: data/prompts_<series>-<kind>.jsonl (see prompts.prompts_slug)."""
+    return DATA / f"prompts_{prompts.prompts_slug(config)}.jsonl"
 
 
 def select(rows: list[dict], limit: int | None) -> list[dict]:
@@ -130,7 +134,7 @@ def main(argv: list[str] | None = None) -> None:
     config = prompts.load_config()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--exercises", default=str(DATA / "exercises.jsonl"))
-    p.add_argument("--out", default=str(prompts_path(config)), help="default data/prompts_<model>.jsonl")
+    p.add_argument("--out", default=str(prompts_path(config)), help="default data/prompts_<series>-<kind>.jsonl")
     p.add_argument("--limit", type=int, default=None, help="render at most this many tasks")
     p.add_argument("--step", type=int, default=0, help="the step given to sample_spec (default 0)")
     p.add_argument("--pool", default="train", choices=sorted(prompts.POOLS))
@@ -145,7 +149,8 @@ def main(argv: list[str] | None = None) -> None:
         # Not a quality filter: with the original code failing, every answer would score 0.
         skipped["exercises with an error (the original code fails in the sandbox), whole file"] = n_error
     write_jsonl_atomic(out, rows)
-    print(f"{len(rows)} prompts for {config['model']['name']} -> {out.as_posix()}")
+    print(f"{len(rows)} prompts for {prompts.prompts_slug(config)} models (config: {config['model']['name']}, "
+          f"{prompts.model_kind(config)}: {', '.join(prompts.kind_formats(config))}) -> {out.as_posix()}")
     for line in summary_lines(rows, skipped):
         print(line)
 
