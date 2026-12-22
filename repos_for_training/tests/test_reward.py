@@ -18,11 +18,13 @@ import pytest
 
 import extract
 import reward
+import sandbox
 from corpus import read_jsonl
 from extract import Task, git_changes
 from reward import (CACHE, Report, cache_key, exit_body, import_roots, normalize_body, pick_tasks, read_report,
                     score, score_many, self_check, stub_body)
 from test_extract import MEAN, MEAN_EMPTY, MEAN_TARGET, MEAN_TASK, STATS, TEST_STATS, git_track, make_minicalc
+from test_sandbox import needs_linux
 
 needs_reportlog = pytest.mark.skipif(
     importlib.util.find_spec("pytest_reportlog") is None or importlib.util.find_spec("pytest_timeout") is None,
@@ -157,6 +159,7 @@ def test_target_scores_1(toy: Path, scratch: Path) -> None:
     assert info["parse_error"] is None and info["error"] is None and info["timeout"] is False
     assert info["task_module_loaded"] is True  # the tests really imported the copy's stats.py
     assert info["returncode"] == 0 and info["cached"] is False
+    assert info["sandbox"] is None  # pytest ended by itself
     assert list(scratch.iterdir()) == []  # the temporary copy is gone
 
 
@@ -200,8 +203,40 @@ def test_infinite_loop_is_killed_at_the_timeout(toy: Path, scratch: Path) -> Non
     value, info = score(MEAN_TASK, "    while True:\n        pass\n", timeout=5)
     assert value == 0.0
     assert info["timeout"] is True and info["returncode"] is None
+    assert info["sandbox"].startswith("time limit reached (5 s)")
     assert info["seconds"] < 30  # killed at 5 s, plus startup; far below pytest-timeout's 30 s per test
     assert list(scratch.iterdir()) == []
+
+
+@needs_reportlog
+@needs_linux
+@pytest.mark.parametrize(("attack", "name"), [
+    ("os.killpg(0, signal.SIGTERM)", "SIGTERM"),          # pytest's process group
+    ("os.kill(os.getppid(), signal.SIGTERM)", "SIGTERM"),  # pytest's parent: once the scorer itself
+    ("os.kill(os.getppid(), signal.SIGKILL)", "SIGKILL"),
+])
+def test_answers_that_signal_their_parent_or_group_score_0(toy: Path, scratch: Path, attack: str, name: str) -> None:
+    # A right answer, after the signal: the signal reaches sandbox.py's launcher, never this
+    # process, and the run is stopped at once. Reaching the asserts proves the caller survived.
+    # With SIGTERM to the parent, pytest itself lives on and may even finish a complete report
+    # before the group kill: the reward is 0 all the same, because the launcher was killed.
+    value, info = score(MEAN_TASK, f"    import os, signal\n    {attack}\n" + MEAN_TARGET)
+    assert value == 0.0 and info["timeout"] is False
+    assert info["sandbox"].startswith(f"the sandbox's launcher was killed by {name}")
+    assert list(scratch.iterdir()) == []
+
+
+@needs_reportlog
+@needs_linux
+def test_endless_memory_scores_0_without_waiting_for_the_time_limit(toy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The kind of answer that took WSL down: pop() with a default never raises, the list grows.
+    monkeypatch.setattr(sandbox, "LIMITS", sandbox.Limits(memory=512 * 2**20))  # MemoryError sooner
+    body = ("    out = []\n    while True:\n        try:\n            out.append((xs.pop(0) if xs else 0, 1))\n"
+            "        except IndexError:\n            break\n    return 0\n")
+    value, info = score(MEAN_TASK, body, timeout=120)
+    assert value == 0.0 and info["timeout"] is False and info["report"] == "complete"
+    assert "MemoryError" in info["output"]
+    assert info["seconds"] < 60
 
 
 @needs_reportlog

@@ -18,12 +18,14 @@ import pytest
 import oracle
 import score_completions
 from fake_completions import as_model_answer
-from score_completions import (completions_slug, group_completions, make_jobs, output_paths, p_hat_histogram,
-                               quartile_label, rate, run, size_bucket, summarize, summary_lines)
+from score_completions import (completions_slug, group_completions, joint_table, make_jobs, no_code_causes,
+                               output_paths, p_hat_histogram, quartile_label, rate, run, size_bucket, stale_rollouts,
+                               summarize, summary_lines, text_sha)
 from test_extract import MEAN_TARGET, MEAN_TASK
 from test_mutants import fresh, toy  # noqa: F401 - fixtures: empty caches, the toy repo with its data/
 from test_oracle import LOG_TASK
 from test_reward import needs_reportlog
+from test_sandbox import needs_linux
 
 FIM = {"format": "fim", "instruction_id": 0, "marker_id": 0, "window_tokens": 1500}
 CHAT = {"format": "chat", "instruction_id": 2, "marker_id": 0, "window_tokens": 1500}
@@ -164,6 +166,75 @@ def test_summarize_and_summary_lines() -> None:
     assert summary_lines(summarize([], exercises)) == ["  (no rollout yet)"]
 
 
+def test_joint_table_and_fpr_by_hole_size() -> None:
+    exercises = {e["task_id"]: e for e in EXERCISES}
+    rollouts = [rollout(MEAN_TASK.task_id, 0, 1.0, True), rollout(MEAN_TASK.task_id, 1, 1.0, False),
+                rollout(LOG_TASK.task_id, 0, 1.0, False), rollout(LOG_TASK.task_id, 1, 1.0, None)]
+    validity = {MEAN_TASK.task_id: (True, None), LOG_TASK.task_id: (True, None)}
+    s = summarize(rollouts, exercises, validity)
+    joint = s["false_positives"]["by_probe_and_q"]
+    # mean: no probe passes, Q_raw 0.8571 (Q4); log_call: a probe passes, Q_raw 0.0 (Q1)
+    assert joint == {"no probe passes": {"Q4": {"n_rewarded": 2, "n_with_verdict": 2, "n_disagree": 1, "rate": 0.5}},
+                     "some probe passes": {"Q1": {"n_rewarded": 2, "n_with_verdict": 1, "n_disagree": 1, "rate": 1.0}}}
+    assert s["false_positives"]["by_size"] == {"1-3": {"n_rewarded": 4, "n_with_verdict": 3, "n_disagree": 2,
+                                                       "rate": 0.6667}}
+    table = joint_table(joint)
+    assert table[0] == "  false positives by probe status x Q_raw quartile (disagree / with a verdict):"
+    assert table[1].split() == ["Q1", "Q4"]
+    assert table[2].split() == ["no", "probe", "passes", "-", "50", "%", "(1/2)"]
+    assert table[3].split() == ["some", "probe", "passes", "100", "%", "(1/1)", "-"]
+    lines = summary_lines(s)
+    assert lines[-3:] == table[1:] and any(line.startswith("  lines 1-3") and "66.7 %" in line for line in lines)
+    assert joint_table({}) == []
+
+
+def test_no_usable_code_by_cause(toy: Path) -> None:
+    texts = ["    # TODO: implement\n", "    if not xs\n", MEAN_TARGET, "", "    # later\n"]
+    completions = {MEAN_TASK.task_id: [(i, text, "stop") for i, text in enumerate(texts)]}
+    rollouts = [rollout(MEAN_TASK.task_id, i, 0.0, None, body="" if i != 2 else MEAN_TARGET) for i in range(5)]
+    rollouts.append(rollout("unknown task", 0, 0.0, None, body=""))  # no completion, spec or exercise: skipped
+    causes = no_code_causes(rollouts, completions, {MEAN_TASK.task_id: FIM}, {MEAN_TASK.task_id: EXERCISES[0]})
+    assert {k: v["cause"] for k, v in causes.items()} == {
+        (MEAN_TASK.task_id, 0): "only comments", (MEAN_TASK.task_id, 1): "syntax error",
+        (MEAN_TASK.task_id, 3): "empty", (MEAN_TASK.task_id, 4): "only comments"}
+    assert causes[(MEAN_TASK.task_id, 1)]["detail"] == "expected ':' (line 1)"
+    s = summarize(rollouts[:5], {MEAN_TASK.task_id: EXERCISES[0]}, None, {MEAN_TASK.task_id: "fim"}, causes)
+    assert s["no_usable_code"]["by_cause"] == {"fim / stop": {"only comments": 2, "syntax error": 1, "empty": 1}}
+    # One example of each cause, the most common first, then the rest (at most EXAMPLES).
+    assert [(e["i"], e["cause"]) for e in s["no_usable_code"]["examples"]["fim / stop"]] == [
+        (0, "only comments"), (1, "syntax error"), (3, "empty")]
+    assert "    fim / stop, by cause: only comments 2, syntax error 1, empty 1" in summary_lines(s)
+    assert "by_cause" not in summarize(rollouts[:5], {})["no_usable_code"]  # without causes: as before
+
+
+def test_text_sha_and_stale_rollouts(toy: Path) -> None:
+    assert text_sha("abc") == "ba7816bf8f01cfea"  # sha256("abc")[:16]
+    completions = {MEAN_TASK.task_id: [(0, MEAN_TARGET, "stop"), (1, "    pass\n", "stop"), (2, "    pass\n", "stop")]}
+    rows = [{**rollout(MEAN_TASK.task_id, 0, 1.0, True, body=MEAN_TARGET), "text_sha": text_sha(MEAN_TARGET)},
+            {**rollout(MEAN_TASK.task_id, 1, 0.0, False, body="    pass\n"), "text_sha": text_sha("other text")},
+            rollout(MEAN_TASK.task_id, 2, 0.0, False, body="    return 0\n"),  # no sha: its body is checked
+            rollout("not in the file", 0, 0.0, None)]
+    specs, exercises = {MEAN_TASK.task_id: FIM}, {MEAN_TASK.task_id: EXERCISES[0]}
+    assert stale_rollouts(rows, completions, specs, exercises) == [(MEAN_TASK.task_id, 1), (MEAN_TASK.task_id, 2)]
+    rows[2]["body"] = "    pass\n"  # what extract_body gives for that completion: not stale
+    assert stale_rollouts(rows, completions, specs, exercises) == [(MEAN_TASK.task_id, 1)]
+
+
+@needs_reportlog
+def test_main_refuses_rollouts_of_other_completions(toy: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    pilot_files(toy)
+    score_completions.main([*ARGS, "--workers", "1"])
+    rows = read(toy / ROLLOUTS)
+    assert all(r["text_sha"] for r in rows)
+    completions = read(toy / "data" / "completions_toy-model.jsonl")  # a new sample replaces the old one
+    completions[0]["text"] = as_model_answer("    return 0\n", MEAN_TASK, "fim")
+    write(toy / "data" / "completions_toy-model.jsonl", completions)
+    with pytest.raises(SystemExit, match="1 rollouts of 1 tasks in .* were made from other completions"):
+        score_completions.main([*ARGS, "--workers", "1"])
+    score_completions.main([*ARGS, "--summary-only"])  # the summary alone still works
+    assert "summary of" in capsys.readouterr().out
+
+
 def test_without_records_every_task_counts_as_not_recorded() -> None:
     s = summarize([rollout("t", 0, 1.0, True)], {}, validity={})
     assert s["oracle_validity"]["excluded"] == {"not recorded": 1} and s["false_positives"]["overall"]["rate"] is None
@@ -250,3 +321,34 @@ def test_worker_pool_gives_the_same_rollouts(toy: Path) -> None:
     key = lambda r: (r["task_id"], r["i"])  # noqa: E731 - completion order may differ
     strip = lambda r: {**r, "info": {**r["info"], "reward": {**r["info"]["reward"], "seconds": 0, "output": ""}}}  # noqa: E731
     assert sorted(map(strip, read(toy / "pool.jsonl")), key=key) == sorted(map(strip, read(toy / "seq.jsonl")), key=key)
+
+
+# Answers that once could stop the run: each must only cost its own reward.
+MISBEHAVING = {
+    "killpg": ("    import os, signal\n    os.killpg(0, signal.SIGTERM)\n" + MEAN_TARGET, "the sandbox's launcher was killed by SIGTERM"),
+    "kill parent (TERM)": ("    import os, signal\n    os.kill(os.getppid(), signal.SIGTERM)\n" + MEAN_TARGET,
+                           "the sandbox's launcher was killed by SIGTERM"),
+    "kill parent (KILL)": ("    import os, signal\n    os.kill(os.getppid(), signal.SIGKILL)\n" + MEAN_TARGET,
+                           "the sandbox's launcher was killed by SIGKILL"),
+    "endless loop": ("    while True:\n        pass\n", "time limit reached"),
+}
+
+
+@needs_reportlog
+@needs_linux
+@pytest.mark.parametrize("workers", [1, 2])  # in this process, and in a pool of worker processes
+def test_misbehaving_answers_never_stop_the_scorer(toy: Path, monkeypatch: pytest.MonkeyPatch, workers: int) -> None:
+    oracle.record(MEAN_TASK)
+    monkeypatch.setattr(score_completions, "exercise_timeout", lambda task: 8)  # the loop's time limit
+    monkeypatch.setattr(oracle, "CALL_LIMIT_MIN", 1.0)  # the loop's replay, per call
+    bodies = [body for body, _ in MISBEHAVING.values()] + [MEAN_TARGET]  # the last one is right
+    todo = [(i, as_model_answer(body, MEAN_TASK, "fim"), "stop") for i, body in enumerate(bodies)]
+    written, failed = run([(EXERCISES[0], FIM, todo)], toy / "rollouts.jsonl", toy / "errors.jsonl",
+                          Path("data") / "calls", workers, mp_context="fork", emit=lambda line: None)
+    assert (written, failed) == (5, 0)  # no task error, no broken worker pool
+    rows = sorted(read(toy / "rollouts.jsonl"), key=lambda r: r["i"])
+    assert [r["reward"] for r in rows] == [0.0, 0.0, 0.0, 0.0, 1.0]
+    for row, (_, reason) in zip(rows, MISBEHAVING.values()):
+        assert row["info"]["reward"]["sandbox"].startswith(reason), row["info"]["reward"]["sandbox"]
+        assert row["oracle_agree"] is False  # its replay died or hit its limits too
+    assert rows[4]["info"]["reward"]["sandbox"] is None and rows[4]["oracle_agree"] is True

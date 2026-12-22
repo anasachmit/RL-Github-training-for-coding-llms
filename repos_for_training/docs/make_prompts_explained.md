@@ -3,7 +3,10 @@
 > Status: **pilot step 3a complete**: the prompts file, the Kaggle sampling notebook, the worked
 > example and the quiz. After the Kaggle trial: FIM prompts only for a base model, the prompts
 > file named per tokenizer series and kind (shared by every model size), and the notebook's
-> `MODEL_NAME`, stop-token and memory fixes.
+> `MODEL_NAME`, stop-token and memory fixes. **2026-12-22:** a run on Kaggle named its output
+> after the prompts file and loaded the 1.5B when the 3B was asked: it was an older copy of the
+> notebook. The notebook now prints its version, the model it will load and the output path, and
+> refuses to sample with an engine that is not the model asked for.
 
 ## 1. Overview
 
@@ -144,15 +147,31 @@ dataset at e.g. `/kaggle/input/datasets/<user>/<slug>/`), reads everything model
 
 1. How to upload, run and download (markdown).
 2. `pip install vllm pyyaml`.
-3. Settings: `MODEL_NAME`, `PROMPTS_NAME`, `GPUS`. Find `config.yaml` and `prompts_*.jsonl` with
-   a recursive glob under `/kaggle/input`; stop with a message unless there is exactly one of each
-   (`PROMPTS_NAME` chooses among several prompts files). Read `generation` and the stop strings.
-4. `LLM(model, dtype="half", max_model_len, seed, tensor_parallel_size=GPUS,
-   enable_prefix_caching=True)` and the `SamplingParams`. **Run it once per session**: a second
-   engine does not free the first and runs out of GPU memory. To change models, restart the
-   kernel; if the GPU is still full after a restart, `!pkill -9 -f EngineCore`.
-5. Sample, 64 prompts per call, appending each chunk's lines to the output.
-6. Count the completions, the finish reasons and the lengths.
+3. Settings: `NOTEBOOK_VERSION`, `MODEL_NAME`, `PROMPTS_NAME`, `GPUS`. Print the version first.
+   Find `config.yaml` and `prompts_*.jsonl` with a recursive glob under `/kaggle/input`; stop with
+   a message unless there is exactly one of each (`PROMPTS_NAME` chooses among several prompts
+   files). Read `generation` and the stop strings. `model_name = MODEL_NAME or model.name`;
+   `out_path = completions_<model_slug(model_name)>.jsonl`. Print `model to load: ...` (and
+   where it comes from: MODEL_NAME or config.yaml) and `output: ...`; warn if an engine of another
+   model is already in memory.
+4. Refuse to run if an engine is already loaded (`llm` exists). Then `LLM(model_name, dtype="half",
+   max_model_len, seed, tensor_parallel_size=GPUS, enable_prefix_caching=True)`, `LOADED_MODEL =
+   model_name`, a check that the engine's own `model_config.model` (when the vLLM version reports
+   it) is that model, and the `SamplingParams`. **Run it once per session**: a second engine does
+   not free the first and runs out of GPU memory. To change models, restart the kernel; if the
+   GPU is still full after a restart, `!pkill -9 -f EngineCore`.
+5. Refuse to sample if `LOADED_MODEL` is not `model_name` (MODEL_NAME changed after the engine was
+   loaded); name the output after `LOADED_MODEL`, the model actually sampled; sample, 64 prompts
+   per call, appending each chunk's lines to the output.
+6. Count the completions, the finish reasons and the lengths, for `LOADED_MODEL`.
+
+**The stale copy (2026-12-22).** A Kaggle notebook is a copy: editing `kaggle/generate.ipynb` in
+the repository does not change a notebook imported earlier. The version committed before
+2026-12-21 named its output `completions_<what follows "prompts_" in the prompts file>.jsonl`
+(`completions_Qwen2.5-Coder-base.jsonl`) and always loaded `config.yaml`'s `model.name`: a
+`MODEL_NAME` added to it was never read. Both symptoms of the run come from that copy. The first
+line the settings cell prints, `generate.ipynb version 2026-12-22`, now shows at once which copy
+runs: an old copy prints no version. Re-import the notebook rather than edit an old one.
 
 **Choices:**
 
@@ -167,12 +186,18 @@ dataset at e.g. `/kaggle/input/datasets/<user>/<slug>/`), reads everything model
 | append per chunk, skip done tasks | a session that stops keeps what it sampled; re-running the cells resumes |
 | `finish_reason` kept | `length` means the answer was cut at `max_tokens` |
 
-**Not tested here:** the notebook needs a GPU and vLLM. `test_make_prompts.py` checks that it is
-valid JSON, ASCII, that every code cell compiles (shell lines removed), and that every
-`generation[...]` key it reads exists in `config.yaml`.
+**Tested without a GPU:** `test_make_prompts.py` checks that the notebook is valid JSON, ASCII,
+that every code cell compiles (shell lines removed), and that every `generation[...]` key it reads
+exists in `config.yaml`. It also RUNS the settings cell on a fake `/kaggle/input` (glob patched):
+with `MODEL_NAME = "Qwen/Qwen2.5-Coder-3B"` the model is the 3B and the output
+`completions_Qwen2.5-Coder-3B.jsonl`; without it, config.yaml's model. And it runs the guards of
+the model and sampling cells (they come before any vLLM call): a second engine, and an engine of
+another model, stop the notebook with a message.
 
 **Tests:** `test_the_notebook_is_valid_and_its_code_compiles`, `test_the_notebook_reads_settings_that_config_yaml_has`,
-`test_the_notebook_names_its_output_after_the_model_it_runs`, `test_the_notebook_passes_special_tokens_as_token_ids`.
+`test_the_notebook_names_its_output_after_the_model_it_runs`, `test_the_notebook_passes_special_tokens_as_token_ids`,
+`test_the_settings_cell_uses_model_name_and_names_the_output_after_it`,
+`test_the_notebook_refuses_a_second_engine_or_the_wrong_one`.
 
 ## 3. Worked example (toy repo `minicalc`)
 

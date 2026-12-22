@@ -49,6 +49,7 @@ from pathlib import Path
 # Shared with Stage 1 so that these rules live in one place: the RepoRecord format, the JSONL
 # helpers, the 'owner/repo' -> 'owner__repo' id, which environment variables are secrets, and
 # what a test file looks like.
+import sandbox
 from corpus import SECRET_VAR, TEST_PATH, RepoRecord, read_jsonl, repo_id
 from holes import STRATEGIES, STUB, Hole, SourceInfo, check_invariants, decode_source, scan, split
 
@@ -131,16 +132,23 @@ def load_stable_tests(paths: RepoPaths) -> frozenset[str]:
 
 
 def run(cmd: list[str], cwd: Path | None = None, timeout: int = 600,
-        extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        extra_env: dict[str, str] | None = None,
+        limits: sandbox.Limits = sandbox.NO_LIMITS) -> subprocess.CompletedProcess:
     """Run a command with secret-looking environment variables removed, and a time limit.
 
-    Like corpus.run, plus extra_env (B1 needs COVERAGE_FILE) and a decoding that never fails.
+    Like corpus.run, plus extra_env (B1 needs COVERAGE_FILE) and resource limits. Through
+    sandbox.run_captured: a launcher in its own session, the whole process group killed at the
+    end (also at the time limit: subprocess.run only killed the command itself), and a decoding
+    that never fails.
 
     Args:
         cmd (list[str]): the program and its arguments.
         cwd (Path | None): working directory; None = the current one.
         timeout (int): seconds before the command is killed.
         extra_env (dict[str, str] | None): variables to add to the (cleaned) environment.
+        limits (sandbox.Limits): sandbox.LIMITS for runs of the repo's tests (third-party code,
+            and B4's `pass` stub, which can make a test loop and eat the memory);
+            sandbox.NO_LIMITS (the default) for git and uv.
 
     Returns:
         subprocess.CompletedProcess: with .returncode, .stdout and .stderr as text.
@@ -151,9 +159,8 @@ def run(cmd: list[str], cwd: Path | None = None, timeout: int = 600,
     env = {k: v for k, v in os.environ.items() if not SECRET_VAR.search(k.upper())}
     env["PYTHONDONTWRITEBYTECODE"] = "1"  # no __pycache__ written into the repo checkout
     env.update(extra_env or {})
-    # errors="replace": a test printing invalid UTF-8 must not crash the pipeline.
-    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=timeout)
+    # UTF-8 with errors="replace": a test printing invalid UTF-8 must not crash the pipeline.
+    return sandbox.run_captured(cmd, cwd, env, timeout, limits)
 
 
 def git_changes(repo: Path) -> list[str]:
@@ -269,7 +276,7 @@ def run_coverage(paths: RepoPaths, timeout: int) -> tuple[int, float]:
     try:
         r = run(coverage_command(paths), cwd=paths.repo, timeout=timeout,
                 # Absolute, because the command runs inside the repo folder, not here.
-                extra_env={"COVERAGE_FILE": str(paths.coverage.resolve())})
+                extra_env={"COVERAGE_FILE": str(paths.coverage.resolve())}, limits=sandbox.LIMITS)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the test suite exceeded {timeout}s under coverage")
     seconds = time.monotonic() - t0
@@ -850,7 +857,7 @@ def run_tests(paths: RepoPaths, tests: tuple[str, ...], timeout: int) -> tuple[i
     """
     t0 = time.monotonic()
     try:
-        code = run(pytest_command(paths, tests), cwd=paths.repo, timeout=timeout).returncode
+        code = run(pytest_command(paths, tests), cwd=paths.repo, timeout=timeout, limits=sandbox.LIMITS).returncode
     except subprocess.TimeoutExpired:
         code = None
     return code, time.monotonic() - t0

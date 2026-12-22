@@ -22,6 +22,9 @@ presentation of each prompt is drawn from a small set of variations:
   model_input(task, spec, tokenizer)-> str          the exact text sent to the model (chat: wrapped
                                                     in the family's chat template)
   extract_body(raw, task, spec)     -> str          the answer as the hole's lines, or ""
+  no_code_cause(raw, task, spec)    -> (cause, detail)   why extract_body found no usable code:
+                                                    empty, an echo of the prompt, only comments,
+                                                    not Python, unfinished, syntax error
   model_slug(), prompts_slug()      -> str          names for files: per model, and per tokenizer
                                                     series and kind (prompts are shared by every
                                                     size of a series: same tokenizer, same text)
@@ -38,8 +41,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import io
+import keyword
 import os
 import re
+import token
 import tokenize
 from dataclasses import dataclass
 from functools import lru_cache
@@ -782,6 +787,40 @@ def strip_blank_edges(lines: list[str]) -> list[str]:
     return lines[filled[0]:filled[-1] + 1] if filled else []
 
 
+def answer_lines(raw: str, task: Task, spec: PromptSpec, config: dict | None = None) -> list[str]:
+    """extract_body's steps before its final check: the answer's lines, not checked, not re-indented.
+
+    Args:
+        raw (str): the model's output.
+        task (Task): the task.
+        spec (PromptSpec): the presentation the answer was given for.
+        config (dict | None): the config; None = load_config().
+
+    Returns:
+        list[str]: what is left after the cuts and the prose trimming (see extract_body); may be
+        empty, or lines that do not parse.
+    """
+    config = config or load_config()
+    context = hole_context(task)
+    text = cut_at_stop(raw, family_entry(config, "stop_strings"))
+    lines = split_lines(text)
+    if spec.format == "chat" and not is_body(lines):  # plain code has no fence (``` is not Python)
+        block = fenced_block(text)
+        lines = lines if block is None else split_lines(block)
+    if context.function and task.strategy in FUNCTION_STRATEGIES:
+        body = whole_function_body(lines, context.function, context.skip_docstring)
+        lines = body if body is not None else lines
+    lines = cut_suffix_echo(cut_at_dedent(drop_prefix_echo(lines, context.before)), context.after)
+    lines = strip_blank_edges(lines)
+    shown = (MARKERS[spec.marker_id] if spec.format == "chat"
+             else None if (comment := fim_comment(spec)) is None else f"# {comment}")
+    if lines and shown is not None and lines[0].strip() == shown:
+        lines = strip_blank_edges(lines[1:])  # the marker (chat) or comment (fim) repeated above the answer
+    if lines and not is_body(lines):
+        lines = strip_blank_edges(trim_prose(lines))
+    return lines
+
+
 def extract_body(raw: str, task: Task, spec: PromptSpec, config: dict | None = None) -> str:
     """Turn a model's raw answer into the hole's lines, ready for reward.score.
 
@@ -808,29 +847,123 @@ def extract_body(raw: str, task: Task, spec: PromptSpec, config: dict | None = N
         For the toy task `mean`, the chat reply "Here you go:\\n```python\\nif not xs:\\n ..."
         gives "    if not xs:\\n ...": the fence content, re-indented by 4 spaces.
     """
-    config = config or load_config()
-    context = hole_context(task)
-    text = cut_at_stop(raw, family_entry(config, "stop_strings"))
-    lines = split_lines(text)
-    if spec.format == "chat" and not is_body(lines):  # plain code has no fence (``` is not Python)
-        block = fenced_block(text)
-        lines = lines if block is None else split_lines(block)
-    if context.function and task.strategy in FUNCTION_STRATEGIES:
-        body = whole_function_body(lines, context.function, context.skip_docstring)
-        lines = body if body is not None else lines
-    lines = cut_suffix_echo(cut_at_dedent(drop_prefix_echo(lines, context.before)), context.after)
-    lines = strip_blank_edges(lines)
-    shown = (MARKERS[spec.marker_id] if spec.format == "chat"
-             else None if (comment := fim_comment(spec)) is None else f"# {comment}")
-    if lines and shown is not None and lines[0].strip() == shown:
-        lines = strip_blank_edges(lines[1:])  # the marker (chat) or comment (fim) repeated above the answer
-    if lines and not is_body(lines):
-        lines = strip_blank_edges(trim_prose(lines))
+    lines = answer_lines(raw, task, spec, config)
     if not is_body(lines):
         return ""  # no code left, or code that does not parse: unusable (its reward would be 0)
+    context = hole_context(task)  # cached: the task's file is read once
     lines = shift_indent(lines, task.indent)
     if not context.line_ending:  # the hole ends the file, which has no final line break
         lines[-1] = lines[-1].rstrip("\r\n")
     elif not lines[-1].endswith(("\n", "\r")):
         lines[-1] += context.line_ending
     return "".join(lines)
+
+
+# ---------------------------------------------------------------- why there is no usable code
+
+NO_CODE_CAUSES = ("empty", "only an echo of the prompt", "only comments", "not Python (prose or another language)",
+                  "unfinished (open bracket, string or block at the end)", "syntax error")
+# Ways to make one line of a longer statement parse on its own (see looks_like_python).
+LINE_WRAPS = ("{}", "({})", "[{}]", "{{{}}}", "f({})", "{})", "{}]", "{}}}", "{} pass", "{}\n pass", "{}:\n pass",
+              "if 1:\n pass\n{}\n pass", "try:\n pass\n{}\n pass")
+KEYWORDS = frozenset(keyword.kwlist) | frozenset(keyword.softkwlist)
+
+
+def looks_like_python(line: str) -> bool:
+    """Whether one line could be part of Python code, even wrong code, rather than prose.
+
+    A line of a longer statement does not parse alone (`"a": 1,` of a dict, `foo(` that opens a
+    call, `else:`), so it is also tried inside brackets, with a closing bracket, as a block header
+    with a body (also with the `:` a model forgot), and after an `if` or a `try`. A line that
+    still fails is Python with a mistake if Python can tokenize it and it does not start with two
+    plain words ("return x if y else raise E" is code; "Here is the code", "Get-Item $x | `"
+    and Chinese prose are not: Python never starts a statement with two names unless the first
+    is a keyword).
+
+    Args:
+        line (str): one line.
+
+    Returns:
+        bool: True for code (blank lines, comments and lone brackets included).
+    """
+    text = line.strip()
+    if not text or text.startswith("#") or all(c in ")]},:; " for c in text):
+        return True
+    for wrap in LINE_WRAPS:
+        try:
+            ast.parse(wrap.format(text))
+        except (SyntaxError, ValueError):
+            continue
+        return True
+    tokens = []
+    try:
+        for t in tokenize.generate_tokens(io.StringIO(text).readline):
+            if t.type not in (tokenize.NEWLINE, tokenize.NL, tokenize.ENDMARKER, tokenize.COMMENT):
+                tokens.append(t)
+    except tokenize.TokenError as e:
+        if "unterminated string" in str(e):
+            return False  # a quote Python cannot close on this line: an apostrophe in prose
+        # else an open bracket or triple-quoted string at the end: the tokens read so far decide
+    except SyntaxError:
+        return False
+    if any(t.type == tokenize.ERRORTOKEN or t.type == tokenize.OP and t.string not in token.EXACT_TOKEN_TYPES
+           for t in tokens):
+        return False  # characters that are not Python: `, $, ?...
+    two_names = len(tokens) >= 2 and tokens[0].type == tokens[1].type == tokenize.NAME
+    return not (two_names and tokens[0].string not in KEYWORDS)
+
+
+def no_code_cause(raw: str, task: Task, spec: PromptSpec, config: dict | None = None) -> tuple[str, str]:
+    """Why extract_body gives "" for an answer: one of NO_CODE_CAUSES, with a short detail.
+
+    Args:
+        raw (str): the model's output.
+        task (Task): the task.
+        spec (PromptSpec): the presentation the answer was given for.
+        config (dict | None): the config; None = load_config().
+
+    Returns:
+        tuple[str, str]: (cause, detail), checked in this order:
+            "empty": nothing but white space before the first stop string;
+            "only an echo of the prompt": the cuts (the repeated code around the hole, the
+                comment or marker the prompt showed) leave nothing;
+            "only comments": every line left is a comment;
+            "unfinished (open bracket, string or block at the end)": a bracket never closed, a
+                triple-quoted string never ended, or a block without a body on the last line;
+            "not Python (prose or another language)": more than half of the lines left that are
+                not comments do not look like Python (looks_like_python); detail: the first one;
+            "syntax error": any other parse error; detail: the parser's message and line.
+        ("usable", "") if extract_body would in fact find code.
+
+    Example:
+        "    # TODO: implement\n" -> ("only comments", ""); "    if x is None\n" -> ("syntax error",
+        "expected ':' (line 1)").
+    """
+    config = config or load_config()
+    if not cut_at_stop(raw, family_entry(config, "stop_strings")).strip():
+        return "empty", ""
+    lines = answer_lines(raw, task, spec, config)
+    if is_body(lines):
+        return "usable", ""
+    code = [line for line in lines if line.strip()]
+    if not code:
+        return "only an echo of the prompt", ""
+    statements = [line for line in code if not line.strip().startswith("#")]
+    if not statements:
+        return "only comments", ""
+    try:
+        parse("async def _body():\n" + "".join(shift_indent(lines, " ")))
+    except (SyntaxError, ValueError) as e:
+        message, row = getattr(e, "msg", str(e)), (getattr(e, "lineno", None) or 1) - 1  # -1: the def line
+        message = re.sub(r"on line (\d+)", lambda m: f"on line {int(m.group(1)) - 1}", message)  # same numbering
+    else:
+        return "syntax error", "does not parse as a function body"
+    last = max(i for i, line in enumerate(lines) if line.strip()) + 1
+    detail = f"{message} (line {row})"
+    if ("was never closed" in message or "unexpected EOF" in message or "unterminated triple-quoted" in message
+            or row >= last and "expected an indented block" in message):
+        return "unfinished (open bracket, string or block at the end)", detail
+    foreign = [line for line in statements if not looks_like_python(line)]
+    if len(foreign) > len(statements) / 2:
+        return "not Python (prose or another language)", foreign[0].strip()[:80]
+    return "syntax error", detail

@@ -1,14 +1,19 @@
 """Tests for make_prompts.py and for the Kaggle notebook it feeds (kaggle/generate.ipynb).
 
 They use the toy minicalc repo in tmp_path and a word-per-token stand-in tokenizer; nothing is
-downloaded and data/ is never touched. The notebook itself needs a GPU: here it is only checked
-to be valid, to compile, and to read the settings config.yaml really has.
+downloaded and data/ is never touched. The notebook itself needs a GPU: here it is checked to be
+valid, to compile and to read the settings config.yaml really has; its settings cell is run on fake
+Kaggle inputs, and its guards (one engine per session, the engine must be the model asked for) are
+run without vLLM.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import glob
 import hashlib
+import io
 import json
 import re
 from collections import Counter
@@ -151,8 +156,62 @@ def test_the_notebook_reads_settings_that_config_yaml_has() -> None:
 def test_the_notebook_names_its_output_after_the_model_it_runs() -> None:
     code = "\n".join(notebook_code())
     assert "MODEL_NAME = None" in code and 'model_name = MODEL_NAME or config["model"]["name"]' in code
-    assert 'slug = re.sub(r"[^A-Za-z0-9._-]", "-", model_name.rsplit("/", 1)[-1])' in code  # prompts.model_slug's rule
+    assert 'return re.sub(r"[^A-Za-z0-9._-]", "-", name.rsplit("/", 1)[-1])' in code  # prompts.model_slug's rule
     assert '"/kaggle/input/**/config.yaml", recursive=True' in code  # nested dataset folders
+    assert "prompts_path" not in code.split("out_path =")[1].split("\n")[0]  # never named after the prompts
+
+
+def settings_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str | None) -> tuple[dict, str]:
+    """Run the notebook's settings cell with MODEL_NAME = model, on a fake /kaggle/input.
+
+    Returns:
+        tuple[dict, str]: (the cell's variables, what it printed).
+    """
+    config = tmp_path / "input" / "config.yaml"
+    config.parent.mkdir()
+    config.write_text(Path(prompts.__file__).with_name("config.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    prompts_file = config.with_name("prompts_Qwen2.5-Coder-base.jsonl")
+    prompts_file.write_text(json.dumps({"task_id": "t", "spec": {"format": "fim"}, "prompt": "x"}) + "\n",
+                            encoding="utf-8")
+    real = glob.glob
+    monkeypatch.setattr(glob, "glob", lambda pattern, recursive=False: (
+        [str(config)] if pattern.endswith("config.yaml") else [str(prompts_file)] if "prompts_" in pattern
+        else real(pattern, recursive=recursive)))
+    cell = next(c for c in notebook_code() if "MODEL_NAME = None" in c)
+    cell = cell.replace("MODEL_NAME = None", f"MODEL_NAME = {model!r}").replace('"/kaggle/working"',
+                                                                               repr(str(tmp_path)))
+    namespace: dict = {}
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        exec(compile(cell, "settings cell", "exec"), namespace)  # noqa: S102 - our own notebook
+    return namespace, printed.getvalue()
+
+
+def test_the_settings_cell_uses_model_name_and_names_the_output_after_it(tmp_path: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("yaml")
+    ns, out = settings_run(tmp_path, monkeypatch, "Qwen/Qwen2.5-Coder-3B")
+    assert ns["model_name"] == "Qwen/Qwen2.5-Coder-3B"
+    assert Path(ns["out_path"]).name == "completions_Qwen2.5-Coder-3B.jsonl"  # not ..._Qwen2.5-Coder-base
+    lines = out.splitlines()
+    assert lines[0].startswith("generate.ipynb version ")  # an old copy of the notebook prints no version
+    assert "model to load: Qwen/Qwen2.5-Coder-3B  (from MODEL_NAME;" in out
+    assert f"output: {ns['out_path']}" in lines
+    (tmp_path / "b").mkdir()
+    ns, out = settings_run(tmp_path / "b", monkeypatch, None)
+    assert ns["model_name"] == load_config()["model"]["name"]  # no MODEL_NAME: config.yaml's model
+    assert "(from config.yaml model.name;" in out
+
+
+def test_the_notebook_refuses_a_second_engine_or_the_wrong_one() -> None:
+    cells = notebook_code()
+    engine = next(c for c in cells if "llm = LLM(" in c)
+    with pytest.raises(SystemExit, match="an engine is already loaded .*restart the kernel"):
+        exec(engine, {"llm": object(), "LOADED_MODEL": "Qwen/Qwen2.5-Coder-1.5B"})  # noqa: S102 - before vLLM
+    sampling = next(c for c in cells if "llm.generate(" in c)
+    with pytest.raises(SystemExit, match="the engine holds Qwen/Qwen2.5-Coder-1.5B, the settings ask for "
+                                         "Qwen/Qwen2.5-Coder-3B"):
+        exec(sampling, {"LOADED_MODEL": "Qwen/Qwen2.5-Coder-1.5B", "model_name": "Qwen/Qwen2.5-Coder-3B"})  # noqa: S102
 
 
 def test_the_notebook_passes_special_tokens_as_token_ids() -> None:

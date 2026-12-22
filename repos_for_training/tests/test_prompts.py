@@ -21,8 +21,8 @@ from extract import Task
 from holes import split_lines
 from prompts import (CHAT_CLOSING, FIM_COMMENTS, FIM_POOLS, INSTRUCTIONS, MARKERS, OMITTED, POOLS, PromptSpec,
                      count_tokens, cut_at_dedent, extract_body, family_entry, file_context, kind_formats, line_kinds,
-                     load_config, model_input, model_slug, prompts_slug, render, sample_spec, shift_indent,
-                     statement_starts)
+                     load_config, looks_like_python, model_input, model_slug, no_code_cause, prompts_slug, render,
+                     sample_spec, shift_indent, statement_starts)
 from test_extract import MEAN_TARGET, MEAN_TASK, STATS, make_minicalc
 from test_probes import BOUNDS, CLAMP_TARGET, CLAMP_TASK
 
@@ -408,3 +408,45 @@ def test_real_prompts(tokenizer: object) -> None:
                 failures.append(f"{name}: {task.task_id}")
     print("fim prompt tokens (by 500):", dict(sorted(sizes.items())))
     assert failures == []
+
+
+# ---------------------------------------------------------------- why there is no usable code
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ('"a": 1,', True),            # a line of a dict
+    ("foo(", True),               # opens a call
+    ("else:", True),
+    ("except ValueError as e:", True),
+    ("})", True),
+    ("x = [i for i in y]", True),
+    ("Here is the implementation of the function.", False),
+    ("Get-WmiObject Win32_Process | `", False),  # PowerShell
+    ("if bundle_root is None", True),             # code that forgot its ":"
+    ("return x if ok else raise ValueError(x)", True),  # code with a mistake: starts with a keyword
+    ("\u53c2\u6570 above \u8c03\u7528 (#139)", False),  # Chinese prose: two names in a row
+])
+def test_looks_like_python(line: str, expected: bool) -> None:
+    assert looks_like_python(line) is expected
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("", ("empty", "")),
+    ("  \n<|endoftext|>    return 1\n", ("empty", "")),  # nothing before the stop string
+    ("    # TODO: implement\n    # (the caller checks xs)\n", ("only comments", "")),
+    ("    if not xs\n", ("syntax error", "expected ':' (line 1)")),  # one line: no trimming can save it
+    ("    return xs.sum() if xs else raise ValueError('empty list')\n", ("syntax error", "invalid syntax (line 1)")),
+    ("    return sum(xs) / (len(xs)\n", ("unfinished (open bracket, string or block at the end)",
+                                        "'(' was never closed (line 1)")),
+    ("    if xs:\n", ("unfinished (open bracket, string or block at the end)",  # line numbers of the body
+                     "expected an indented block after 'if' statement on line 1 (line 1)")),
+    ("Here is how to compute the mean of the numbers.\nDivide their sum by their count, then stop.\n",
+     ("not Python (prose or another language)", "Here is how to compute the mean of the numbers.")),
+    ('def log_call(name, level="info"):\n    """Log a call and return the message."""\n',
+     ("only an echo of the prompt", "")),  # the code after the hole, repeated
+    (MEAN_TARGET, ("usable", "")),
+])
+def test_no_code_cause(toy: Path, raw: str, expected: tuple[str, str]) -> None:
+    assert no_code_cause(raw, MEAN_TASK, FIM) == expected
+    assert (extract_body(raw, MEAN_TASK, FIM) == "") is (expected[0] != "usable")  # the same steps
+
