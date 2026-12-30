@@ -1,6 +1,8 @@
 # fake_completions.py explained
 
-> Status: **pilot step 4 tool**: known answers for the smoke run, the worked example and the quiz.
+> **Development tool.** Writes completions with known answers (the target, `pass`, a wrong body)
+> to test the scoring stage without a GPU.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

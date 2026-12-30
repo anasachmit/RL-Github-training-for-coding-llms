@@ -1,9 +1,9 @@
 # holes.py explained
 
-> Status: **Part A complete**: steps **A1** (types, `split_lines`, `split`), **A2** (AST helpers
-> and the `function_body` strategy), **A3** (`check_invariants`), **A4** (`decode_source`,
-> `parse`, `check_source`, golden fixtures, stdlib corpus test) and **A5** (`function_body_no_doc`,
-> `block`, `tail`, `statement_span`).
+> **Stage 2a, where the holes are.** Pure functions that find candidate holes in a Python file (a
+> function body, a block, a statement span) and cut the file into prefix, target and suffix. No
+> file or process I/O.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

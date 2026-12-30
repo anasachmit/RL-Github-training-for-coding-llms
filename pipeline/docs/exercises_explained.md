@@ -1,8 +1,8 @@
 # exercises.py explained
 
-> Status: **Q4 complete**, then **fast mode** (pilot step 1): 10 mutants per task and no
-> full-suite runs by default; `--full-suite` keeps `k_full` and `Q_rel` for audits (section 2,
-> "Fast mode").
+> **Stage 4, the ranking signals of every task.** Runs the probes and the mutants on every task
+> and stores the results next to it: an exercise is a task plus its quality measures.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

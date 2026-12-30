@@ -43,7 +43,7 @@ from holes import (
     valid_spans,
 )
 
-PROJECT = pathlib.Path(__file__).resolve().parent.parent  # repos_for_training/
+PROJECT = pathlib.Path(__file__).resolve().parent.parent  # pipeline/
 
 
 def code(text: str) -> str:

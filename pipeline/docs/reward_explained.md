@@ -1,9 +1,8 @@
 # reward.py explained
 
-> Status: **Q1 complete** (one step): the reward, its self-check on real tasks, its worked example
-> and its quiz. **Hardened 2026-12-22:** pytest now runs through `sandbox.py` (launcher in its own
-> session, memory/process/file-size limits); `info["sandbox"]` says why a run did not end by
-> itself, and any such run scores 0.
+> **Stage 3, the reward.** Puts an answer in the hole of a temporary copy of the repo and returns
+> 1.0 only if every covering test passes, as pytest's report log says (never its exit code).
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

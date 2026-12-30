@@ -1,7 +1,9 @@
 # sandbox.py explained
 
-> Status: **new (2026-12-22)**, after the 1.5B pilot run crashed WSL twice on its last task. Every
-> subprocess that runs code we do not trust (reward, oracle, extract, corpus) now starts here.
+> **Safety layer.** Every subprocess that runs untrusted code (answers, repo tests) starts here: a
+> launcher in its own session, memory, process and file-size limits, and the whole process group
+> killed at the end.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

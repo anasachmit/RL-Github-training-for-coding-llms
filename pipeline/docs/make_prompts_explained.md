@@ -1,12 +1,8 @@
 # make_prompts.py explained (and kaggle/generate.ipynb)
 
-> Status: **pilot step 3a complete**: the prompts file, the Kaggle sampling notebook, the worked
-> example and the quiz. After the Kaggle trial: FIM prompts only for a base model, the prompts
-> file named per tokenizer series and kind (shared by every model size), and the notebook's
-> `MODEL_NAME`, stop-token and memory fixes. **2026-12-22:** a run on Kaggle named its output
-> after the prompts file and loaded the 1.5B when the 3B was asked: it was an older copy of the
-> notebook. The notebook now prints its version, the model it will load and the output path, and
-> refuses to sample with an engine that is not the model asked for.
+> **Stage 6, prompts and sampling.** Renders one prompt per exercise; the Kaggle notebook
+> `kaggle/generate.ipynb` samples completions with vLLM on a free GPU.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

@@ -1,7 +1,8 @@
 # extract.py explained
 
-> Status: **Part B complete**: steps **B1** (`coverage`), **B2** (`holes`), **B3** (`covering`),
-> **B4** (`verify`) and **B5** (`run`, `check`), the worked example and the quiz.
+> **Stage 2, from a built repo to verified tasks.** Per-test coverage, candidate holes, the tests
+> that cover each hole, and the check that those tests fail when the hole holds only `pass`.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 
