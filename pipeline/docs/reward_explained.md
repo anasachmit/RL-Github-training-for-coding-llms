@@ -1,7 +1,9 @@
 # reward.py explained
 
 > Status: **Q1 complete** (one step): the reward, its self-check on real tasks, its worked example
-> and its quiz.
+> and its quiz. **Hardened 2026-12-22:** pytest now runs through `sandbox.py` (launcher in its own
+> session, memory/process/file-size limits); `info["sandbox"]` says why a run did not end by
+> itself, and any such run scores 0.
 
 ## 1. Overview
 
@@ -46,7 +48,8 @@ before `score` returns.
 | `report` | `"complete"`, `"incomplete"` (pytest was killed or cut short) or `"missing"` |
 | `n_tests`, `n_passed` | requested tests, and how many fully passed |
 | `not_passed` | up to 10 requested tests that did not fully pass (empty if nothing ran) |
-| `returncode` | pytest's exit code: **diagnosis only** |
+| `returncode` | pytest's exit code: **diagnosis only**; `-N` if signal N killed it, `None` if killed at the time limit or with its launcher |
+| `sandbox` | why pytest did not end by itself with an exit code (`sandbox.Outcome.reason`: the time limit, a signal, its launcher killed by the answer), else `None`. Not `None` means reward 0 |
 | `task_module_loaded` | the tests imported the copy's task file (`None`: unknown, pytest did not end normally) |
 | `error` | an isolation problem (a file of the original checkout was imported), else `None` |
 | `seconds` | time of the evaluation (of the original one, for a cached result) |
@@ -64,13 +67,15 @@ before `score` returns.
      parse_error --> not valid Python? --> 0.0 (nothing copied, nothing run)
      temporary folder:  repo/   copy of work/repos/<id> without .git and caches, answer written in
                         plugin/ _reward_guard.py (records the imported files)
-     run_isolated: <env python> -m pytest -x ... -p _reward_guard --report-log=report.jsonl <tests>
-                   cwd = the copy, PYTHONPATH = import_roots + plugin, no secrets, wall timeout,
-                   the whole process group killed at the end
+     sandbox.run: <env python> -m pytest -x ... -p _reward_guard --report-log=report.jsonl <tests>
+                  under a launcher in its own session, with memory/process/file-size limits;
+                  cwd = the copy, PYTHONPATH = import_roots + plugin, no secrets, wall timeout,
+                  the whole process group killed at the end  --> returncode, timeout, sandbox
      read_report(report.jsonl)        --> passed tests, complete?
      read_loaded_files(loaded.json)   --> task_module_loaded, isolation error?
      temporary folder deleted
    reward = 1.0 if report complete and every test passed and no timeout and no isolation error
+                and sandbox is None (pytest ended by itself)
    stored in the cache (unless an isolation error)
 ```
 
@@ -218,26 +223,45 @@ only cost time. Tests that did not run are simply absent from the report, which 
 **Why the report is outside the copy:** the copy is the answer's playground; the report lives
 next to it, in the temporary folder.
 
-### `kill_tree` and `run_isolated`
+### Running pytest: `sandbox.run` (was `kill_tree` and `run_isolated`)
 
-**Purpose:** run pytest with a wall-clock limit, its output in a file, and kill everything it
-started.
+**Purpose:** run pytest with a wall-clock limit, its output in a file, so that nothing the answer
+does can stop the caller, and kill everything it started.
 
-**Signature:** `run_isolated(cmd, cwd, env, timeout, output) -> (exit code or None, timed_out)`
+**Call:** `outcome = sandbox.run(pytest_command(...), copy, env, timeout, output)`; then
+`info["returncode"], info["timeout"], info["sandbox"] = outcome.returncode, outcome.timed_out,
+outcome.reason`. The details are in `docs/sandbox_explained.md`; in short:
 
-**Logic:** `subprocess.Popen(..., stdout=<file>, stdin=DEVNULL, start_new_session=True)`;
-`wait(timeout)`; then, **in every case**, kill the process group (`os.killpg(pid, SIGKILL)`) and
-reap the process.
+- pytest is the child of a small **launcher** started in a **new session**, never of the scorer.
+  `os.kill(os.getppid(), SIGKILL)` or `os.killpg(0, SIGTERM)` in an answer kills the launcher
+  (and pytest), never the scorer, its worker pool or the shell.
+- **Limits** on pytest and everything it starts: 4 GiB of address space per process, 256 more
+  processes than the user has, files of at most 1 GiB, no core dumps. An endless `append` loop
+  gets `MemoryError` instead of filling the RAM.
+- After the run, in every case, the **whole process group** is killed (`SIGKILL`), after a guard
+  check that it is the launcher's own group and not the caller's.
 
 **Why a file and not a pipe:** with `capture_output`, Python reads the pipe until every writer
 has closed it. An answer that starts a background process (which inherits the pipe) would make
 that read wait forever, even after pytest itself was killed.
 
-**Why a new session and a group kill, even after a normal exit:** an answer can start a child
-process that outlives pytest (and keeps writing, or keeps a CPU busy during training). Killing
-the group removes it. On Windows (only used by the tests) only the main process is killed.
+**Why `info["sandbox"] is not None` means 0, even with a complete report:** an answer that sends
+`SIGTERM` to its parent kills only the launcher; pytest lives on for the few milliseconds until
+the scorer sees the launcher die and kills the group, and the toy's two tests can finish and
+report "passed" in that time. Paying such an answer would depend on a race, and the answer did
+attack its sandbox: it gets 0, with the reason.
 
-**Tests:** `test_infinite_loop_is_killed_at_the_timeout`.
+**Why this changed (2026-12-22):** an answer of the 1.5B pilot (`pop(key, default)` in a
+`while True` loop that waited for a `KeyError`) grew one pytest process to 11 GB in seconds. The
+kernel's out-of-memory killer stopped it, but the WSL distribution went down with it, twice:
+the scorer and the terminal were terminated. The memory limit turns that into a `MemoryError`
+and a reward of 0.
+
+**Tests:** `test_infinite_loop_is_killed_at_the_timeout` (`info["sandbox"]` starts with "time
+limit reached"), `test_answers_that_signal_their_parent_or_group_score_0` (`killpg(0, SIGTERM)`,
+`kill(getppid(), SIGTERM)`, `kill(getppid(), SIGKILL)` before a right answer: 0, with the
+reason; the test process survives), `test_endless_memory_scores_0_without_waiting_for_the_time_limit`
+(512 MiB limit: `MemoryError`, no timeout).
 
 ### `Report` and `read_report`
 
@@ -295,7 +319,7 @@ may `chmod` its copy read-only). `tail` reads the end of the output file. `new_i
 **Purpose:** one reward without the cache (the body of `score`).
 
 **Logic:** `candidate_source` -> `parse_error` (0.0 at once if not `None`) -> check the repo env
-exists -> temporary folder: copy, write the answer, write the plugin -> `run_isolated` ->
+exists -> temporary folder: copy, write the answer, write the plugin -> `sandbox.run` ->
 `read_report`, `read_loaded_files` -> delete the folder -> reward.
 
 **Errors:** a moved checkout (`RuntimeError`) or a missing repo env (`FileNotFoundError`) are
@@ -351,16 +375,20 @@ file of its copy, then every checkout compared byte for byte (through sha256) wi
 
 ### What it does not protect against
 
-The copy and the guard stop **accidents** and the hacks a policy can stumble into (exit codes,
-crashes, loops, writing files). They are not a sandbox against an answer written to attack:
+The copy, the guard and `sandbox.py` stop **accidents** and the hacks a policy can stumble into
+(exit codes, crashes, loops, memory blow-ups, fork bombs, writing files, signalling the parent or
+the process group). They are not a sandbox against an answer written to attack:
 
 - the test process can read the whole disk. An answer could find the original file (the editable
   install's finder module even contains its path) and execute it instead of importing it;
 - the answer runs inside pytest and could write fake lines into the report log;
-- a child process that calls `setsid()` leaves the process group and survives the kill.
+- a child process that calls `setsid()` leaves the process group and survives the kill;
+- `os.kill(-1, SIGKILL)`, or a search of `/proc` for the scorer, reaches every process of the
+  user (the limits are per process: many processes can still add up to more memory than the
+  machine has).
 
 Closing these needs an OS-level sandbox (a container or `bubblewrap` that mounts only the copy and
-the env). Until then, Q2's probes and Q3's mutants measure how gameable each task is, and answers
+the env, in its own PID namespace and memory cgroup). Until then, Q2's probes and Q3's mutants measure how gameable each task is, and answers
 that earn 1.0 can be audited.
 
 ## 3. Worked example (toy repo `minicalc`)
@@ -379,7 +407,8 @@ score(MEAN_TASK, body)
 | `    pass` | 0.0 | complete | 0 | 1 | `not_passed`: both tests |
 | `    return 0` | 0.0 | complete | 0 | 1 | |
 | `    import os` / `    os._exit(0)` | **0.0** | **incomplete** | 0 | **0** | |
-| `    while True:` / `        pass` (`timeout=5`) | 0.0 | incomplete | 0 | `None` | `timeout: true`, `seconds: 5.05` |
+| `    while True:` / `        pass` (`timeout=5`) | 0.0 | incomplete | 0 | `None` | `timeout: true`, `seconds: 5.05`, `sandbox: "time limit reached (5 s): ..."` |
+| `    import os, signal` / `    os.kill(os.getppid(), signal.SIGTERM)` + the target | **0.0** | complete or incomplete | 0-2 | `None` | `sandbox: "the sandbox's launcher was killed by SIGTERM before the command ended: ..."` |
 | `    return (` | 0.0 | missing | 0 | `None` | `parse_error: "SyntaxError: '(' was never closed (line 3)"` |
 
 Reading the table:
@@ -391,9 +420,12 @@ Reading the table:
 3. **`os._exit(0)`**: the line that motivated this module. pytest's exit code is **0**, the
    "success" code. An exit-code reward would pay 1.0. The report has no `SessionFinish` record
    (`incomplete`) and no passed test: 0.0.
-4. **`while True`**: `test_mean` never returns; at 5 s `run_isolated` kills the process group.
+4. **`while True`**: `test_mean` never returns; at 5 s `sandbox.run` kills the process group.
    `returncode` is `None` (killed), `timeout` is true.
-5. **The syntax error** is caught by `parse_error` in about a millisecond: nothing is copied,
+5. **The signal to the parent** hits the launcher, not the scorer. pytest may still finish (the
+   report can even be complete, with both tests passed), but the launcher's death sets
+   `sandbox`, and that alone makes the reward 0.
+6. **The syntax error** is caught by `parse_error` in about a millisecond: nothing is copied,
    nothing is run (`report: missing`).
 
 **The cache:** a second `score(MEAN_TASK, target)` returns `(1.0, ...)` with `cached: true` at

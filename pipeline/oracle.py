@@ -7,8 +7,9 @@ question: does the answer BEHAVE like the original code on the inputs the tests 
   record(task)      -> dict   run the covering tests on the ORIGINAL code, in a temporary copy,
                               with a recorder on the function around the hole (task.qualname);
                               keep up to MAX_CALLS distinct calls: the arguments pickled at
-                              entry, then the return value (or the exception type) and the
-                              arguments' state after the call. Calls that cannot be pickled are
+                              entry, then the return value (or the exception type), the
+                              arguments' state after the call, and the ids of the tests that
+                              made this input (to split calls by test file later: file_split). Calls that cannot be pickled are
                               skipped and counted. Each kept call is then replayed on the original
                               code in a FRESH copy; a call whose replay differs (it depends on the
                               clock, on randomness, on files the tests made...) is dropped as
@@ -35,6 +36,10 @@ How it works, and why:
   - The recorded arguments are unpickled ONLY in the replay subprocess, inside the copy, never in
     this process: unpickling runs code of the repo. The recorder hands its results back as JSON.
   - Replays run with PYTHONHASHSEED=0 like the recording, so set orders match.
+  - The recording and every replay start through sandbox.run, as reward.py's pytest does: a
+    launcher in its own session, memory/process/file-size limits, the group killed at the end.
+    A replay that loops, eats memory, kills its parent or its process group only ends itself
+    (its calls then count as not finished: "the replay process died").
 
 Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training):
 
@@ -68,12 +73,14 @@ from pathlib import Path
 import extract
 import mutants
 import reward
+import sandbox
 from corpus import read_jsonl
 from extract import DATA, Task
 from holes import iter_functions, parse
 
 CALLS = DATA / "calls"
-FORMAT = 2               # layout version of the .pkl files; another version is recorded again
+FORMAT = 3               # layout version of the .pkl files written now (3: each call has "tests")
+READABLE = (2, 3)        # versions check() can use; an older one, or one below FORMAT, is recorded again
 MAX_CALLS = 50           # distinct calls kept per task
 MAX_ATTEMPTS = 1000      # calls whose arguments the recorder pickles before it stops trying
 MAX_PICKLE = 1_000_000   # bytes: arguments or results bigger than this are skipped (and counted)
@@ -105,7 +112,8 @@ CO_VARARGS, CO_VARKEYWORDS = 0x04, 0x08
 
 stats = {"n_seen": 0, "n_unpicklable": 0, "n_large": 0, "n_duplicate": 0, "n_errors": 0}
 calls = []         # finished calls, in the order they ended
-seen = set()       # pickled arguments already taken: one call per distinct input
+seen = {}          # pickled arguments already taken (one call per distinct input) -> the tests that made them
+current = {"test": None}  # the id of the test running now (None: collection, session start/end)
 pending = {}       # id(frame) -> (pickled arguments, start time, the argument objects)
 targets = set()    # code objects known to be the watched function
 meta = {"module": None, "sys_path": None, "attempts": 0}
@@ -159,6 +167,16 @@ def snapshot(value, count=True):
     return data
 
 
+def pytest_runtest_logstart(nodeid, location):
+    """A test begins (its setup, call and teardown follow): the calls from now on are its own."""
+    current["test"] = nodeid
+
+
+def pytest_runtest_logfinish(nodeid, location):
+    """A test ended: calls until the next one (session teardown) belong to no test."""
+    current["test"] = None
+
+
 def on_start(code, offset):
     """PY_START: a call of some function begins."""
     if not is_target(code):
@@ -167,7 +185,7 @@ def on_start(code, offset):
         return None
     try:
         stats["n_seen"] += 1
-        if len(calls) + len(pending) >= MAX_CALLS or meta["attempts"] >= MAX_ATTEMPTS:
+        if meta["attempts"] >= MAX_ATTEMPTS:
             return None
         meta["attempts"] += 1
         frame = sys._getframe(1)  # the frame of the call that triggered the event
@@ -178,10 +196,14 @@ def on_start(code, offset):
         data = snapshot(args)
         if data is None:
             return None
-        if data in seen:
+        if data in seen:  # an input already taken: note which test made it too
             stats["n_duplicate"] += 1
+            if current["test"] not in seen[data]:
+                seen[data].append(current["test"])
             return None
-        seen.add(data)
+        if len(calls) + len(pending) >= MAX_CALLS:
+            return None  # a new input past the cap: not kept (duplicates above are still noted)
+        seen[data] = [current["test"]]
         pending[id(frame)] = (data, time.perf_counter(), args)
     except Exception:  # the recorder must never break a test
         stats["n_errors"] += 1
@@ -252,7 +274,10 @@ def pytest_sessionfinish(session, exitstatus):
             continue
         if isinstance(name, str) and os.path.normcase(os.path.realpath(name)) == FILE:
             loaded = True
-    payload = {"calls": calls[:MAX_CALLS], "stats": stats, "module": meta["module"],
+    kept = calls[:MAX_CALLS]
+    for call in kept:  # every test that made this input, in the order they ran (None: outside a test)
+        call["tests"] = seen.get(base64.b64decode(call["args"]), [])
+    payload = {"calls": kept, "stats": stats, "module": meta["module"],
                "sys_path": meta["sys_path"], "module_loaded": loaded, "error": error}
     with open(os.environ["ORACLE_OUT"], "w", encoding="utf-8") as out:
         json.dump(payload, out)
@@ -546,8 +571,8 @@ def make_copy(task: Task, body: str) -> tuple[Path, Path, Path]:
         body (str): what goes in the hole (normalized).
 
     Returns:
-        tuple[Path, Path, Path]: (sandbox, copy, plugin folder); the caller removes the sandbox
-        with reward.remove_tree.
+        tuple[Path, Path, Path]: (sandbox folder, copy, plugin folder); the caller removes the
+        sandbox folder with reward.remove_tree.
 
     Raises:
         ValueError: if the candidate file does not parse (nothing is created then).
@@ -555,13 +580,13 @@ def make_copy(task: Task, body: str) -> tuple[Path, Path, Path]:
     text, encoding = reward.candidate_source(task, body)
     if (error := reward.parse_error(text, encoding)) is not None:
         raise ValueError(error)
-    sandbox = Path(tempfile.mkdtemp(prefix="oracle-", dir=reward.TMP_ROOT))
-    copy = sandbox / "repo"
+    folder = Path(tempfile.mkdtemp(prefix="oracle-", dir=reward.TMP_ROOT))
+    copy = folder / "repo"
     shutil.copytree(extract.repo_paths(task.repo).repo, copy, ignore=reward.COPY_IGNORE, symlinks=True)
     (copy / task.file_path).write_bytes(text.encode(encoding))
-    plugin = sandbox / "plugin"
+    plugin = folder / "plugin"
     plugin.mkdir()
-    return sandbox, copy, plugin
+    return folder, copy, plugin
 
 
 def oracle_env(task: Task, copy: Path, plugin: Path, extra: dict[str, str]) -> dict[str, str]:
@@ -628,11 +653,11 @@ def run_recorder(task: Task, firstlineno: int, timeout: float) -> tuple[dict | N
         relative to the copy (relative_sys_path), or None; why there is none or why it cannot be
         trusted, else None).
     """
-    sandbox, copy, plugin = make_copy(task, task.target)
+    folder, copy, plugin = make_copy(task, task.target)
     try:
         (plugin / f"{RECORDER_MODULE}.py").write_text(RECORDER_SOURCE, encoding="utf-8")
         (plugin / f"{reward.GUARD_MODULE}.py").write_text(reward.GUARD_SOURCE, encoding="utf-8")
-        out, loaded = sandbox / "recorded.json", sandbox / "loaded.json"
+        out, loaded = folder / "recorded.json", folder / "loaded.json"
         env = oracle_env(task, copy, plugin, {
             "ORACLE_FILE": str(copy / task.file_path), "ORACLE_QUALNAME": task.qualname,
             "ORACLE_FIRSTLINENO": str(firstlineno), "ORACLE_MAX_CALLS": str(MAX_CALLS),
@@ -641,17 +666,17 @@ def run_recorder(task: Task, firstlineno: int, timeout: float) -> tuple[dict | N
         python = extract.repo_paths(task.repo).python.absolute()
         cmd = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:randomly",
                "-o", "addopts=", f"--timeout={reward.PER_TEST_TIMEOUT}",
-               # Test temp files inside the sandbox: they disappear with it, so a call that needs
+               # Test temp files inside the sandbox folder: they disappear with it, so a call that needs
                # them fails its stability replay instead of failing every later check.
-               f"--basetemp={sandbox / 'pytest-tmp'}",
+               f"--basetemp={folder / 'pytest-tmp'}",
                "-p", reward.GUARD_MODULE, "-p", RECORDER_MODULE, *task.covering_tests]
-        _, timed_out = reward.run_isolated(cmd, copy, env, timeout, sandbox / "output.txt")
-        if timed_out:
+        # sandbox.run (as for the reward): a launcher in its own session, limits, group kill.
+        if sandbox.run(cmd, copy, env, timeout, folder / "output.txt").timed_out:
             return None, f"the recording run hit its time limit ({timeout:.0f} s)"
         try:
             payload = json.loads(out.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            output = reward.tail(sandbox / "output.txt", 300)
+            output = reward.tail(folder / "output.txt", 300)
             return None, f"the test run ended before the recorder wrote its calls: {output!r}"
         files = reward.read_loaded_files(loaded) or []
         leaked = [f for f in files if reward.inside(f, extract.repo_paths(task.repo).repo)]
@@ -662,10 +687,10 @@ def run_recorder(task: Task, firstlineno: int, timeout: float) -> tuple[dict | N
         payload["sys_path"] = relative_sys_path(payload["sys_path"], copy)  # while the copy exists
         return payload, None
     finally:
-        reward.remove_tree(sandbox)
+        reward.remove_tree(folder)
 
 
-def replay(task: Task, body: str, meta: dict, calls: list[dict]) -> tuple[list[dict], bool]:
+def replay(task: Task, body: str, meta: dict, calls: list[dict]) -> tuple[list[dict], bool, str | None]:
     """Replay calls on the function with `body` in the hole, in a fresh copy and a subprocess.
 
     Args:
@@ -675,16 +700,17 @@ def replay(task: Task, body: str, meta: dict, calls: list[dict]) -> tuple[list[d
         calls (list[dict]): recorded calls (args, outcome, effects as bytes; seconds).
 
     Returns:
-        tuple[list[dict], bool]: (one row per call that finished, in order: {"status": "agree" |
-        "mismatch" | "unloadable", "detail"}; or a single {"status": "load_error"} row; whether
-        the whole replay hit its time limit).
+        tuple[list[dict], bool, str | None]: (one row per call that finished, in order:
+        {"status": "agree" | "mismatch" | "unloadable", "detail"}; or a single {"status":
+        "load_error"} row; whether the whole replay hit its time limit; how the replay process
+        ended if a signal ended it or its launcher, as sandbox.Outcome.reason says, else None).
 
     Raises:
         ValueError: if the candidate file does not parse.
     """
-    sandbox, copy, plugin = make_copy(task, body)
+    folder, copy, plugin = make_copy(task, body)
     try:
-        script, spec_file, results = plugin / REPLAY_SCRIPT, sandbox / "calls.pkl", sandbox / "results.jsonl"
+        script, spec_file, results = plugin / REPLAY_SCRIPT, folder / "calls.pkl", folder / "results.jsonl"
         script.write_text(REPLAY_SOURCE, encoding="utf-8")
         spec = {"module": meta["module"], "qualname": meta["qualname"], "firstlineno": meta["firstlineno"],
                 "path": str(copy / task.file_path),
@@ -694,8 +720,9 @@ def replay(task: Task, body: str, meta: dict, calls: list[dict]) -> tuple[list[d
         spec_file.write_bytes(pickle.dumps(spec, protocol=4))  # protocol 4: any Python 3.8+ reads it
         timeout = REPLAY_OVERHEAD + sum(call["limit"] for call in spec["calls"])
         python = extract.repo_paths(task.repo).python.absolute()
-        _, timed_out = reward.run_isolated([str(python), str(script), str(spec_file), str(results)], copy,
-                                           oracle_env(task, copy, plugin, {}), timeout, sandbox / "output.txt")
+        # A replay that kills its parent or its group, or eats the memory, only ends itself.
+        outcome = sandbox.run([str(python), str(script), str(spec_file), str(results)], copy,
+                              oracle_env(task, copy, plugin, {}), timeout, folder / "output.txt")
         rows = []
         if results.exists():
             for line in results.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -703,9 +730,9 @@ def replay(task: Task, body: str, meta: dict, calls: list[dict]) -> tuple[list[d
                     rows.append(json.loads(line))
                 except ValueError:
                     break  # a line cut by a crash: the calls after it did not finish either
-        return rows, timed_out
+        return rows, outcome.timed_out, None if outcome.timed_out else outcome.reason
     finally:
-        reward.remove_tree(sandbox)
+        reward.remove_tree(folder)
 
 
 # ---------------------------------------------------------------- record
@@ -725,7 +752,7 @@ def decode_calls(raw: list[dict]) -> list[dict]:
         calls.append({"args": base64.b64decode(call["args"]),
                       "outcome": (kind, base64.b64decode(value) if kind == "return" else value),
                       "effects": None if call["effects"] is None else base64.b64decode(call["effects"]),
-                      "seconds": float(call["seconds"])})
+                      "seconds": float(call["seconds"]), "tests": list(call.get("tests") or [])})
     return calls
 
 
@@ -739,7 +766,9 @@ def record_calls(task: Task) -> dict:
         dict: the record: format, task_id, qualname, file_path, firstlineno, module, sys_path,
         oracle_valid (the replay of `pass` disagrees), pass_check ({"agree", "n_calls",
         "mismatch"} of that replay, None without calls),
-        calls (each {"args", "outcome", "effects", "seconds"}, values still pickled), stats
+        calls (each {"args", "outcome", "effects", "seconds", "tests"}, values still pickled;
+        "tests": the ids of every test that made this input, in the order they ran, None for a
+        call made outside any test; see call_test_files), stats
         (n_seen, n_unpicklable, n_large, n_duplicate, n_errors, n_unloadable: pickled but not
         unpicklable in a fresh process, n_unstable: replayed differently, n_kept), reason (why
         no call was kept, else None).
@@ -767,7 +796,7 @@ def record_calls(task: Task) -> dict:
                          "the tests never called the function" if payload["module_loaded"] else
                          "the tests never imported the task's file")
         return rec
-    rows, _ = replay(task, task.target, rec, calls)
+    rows, _, _ = replay(task, task.target, rec, calls)
     if rows and rows[0]["status"] == "load_error":
         rec["stats"]["n_unstable"] = len(calls)
         rec["reason"] = f"the replay cannot load the function: {rows[0]['detail']}"
@@ -785,8 +814,8 @@ def record_calls(task: Task) -> dict:
         return rec
     # The validity test: an oracle that cannot tell B4's `pass` stub from the original (a function
     # whose only effect is a file or a global, inputs that never reach the code...) says nothing.
-    stub_rows, timed_out = replay(task, reward.stub_body(task), rec, rec["calls"])
-    agree, compared, mismatch = verdict(stub_rows, len(rec["calls"]), timed_out)
+    stub_rows, timed_out, died = replay(task, reward.stub_body(task), rec, rec["calls"])
+    agree, compared, mismatch = verdict(stub_rows, len(rec["calls"]), timed_out, died)
     rec["pass_check"] = {"agree": agree, "n_calls": compared, "mismatch": mismatch}
     rec["oracle_valid"] = agree is False
     return rec
@@ -811,7 +840,10 @@ def write_record(rec: dict, folder: Path = CALLS) -> Path:
 
 
 def load_record(task_id: str, folder: Path = CALLS) -> dict | None:
-    """The record of a task, or None if there is none (or one of another FORMAT).
+    """The record of a task, or None if there is none (or one of a version check() cannot use).
+
+    Version 2 has no "tests" in its calls; check() needs none, so it is still read (the pilot's
+    data/calls is version 2). main() records it again as version 3.
 
     The file holds only builtins (the arguments stay pickled bytes inside it), so loading it
     runs no repo code.
@@ -827,7 +859,7 @@ def load_record(task_id: str, folder: Path = CALLS) -> dict | None:
     if not path.exists():
         return None
     rec = pickle.loads(path.read_bytes())
-    return rec if rec.get("format") == FORMAT else None
+    return rec if rec.get("format") in READABLE else None
 
 
 def record(task: Task, folder: Path = CALLS) -> dict:
@@ -852,13 +884,18 @@ def record(task: Task, folder: Path = CALLS) -> dict:
 # ---------------------------------------------------------------- check
 
 
-def verdict(rows: list[dict], n: int, timed_out: bool) -> tuple[bool | None, int, str | None]:
+def verdict(rows: list[dict], n: int, timed_out: bool,
+            died: str | None = None) -> tuple[bool | None, int, str | None]:
     """Turn a replay's rows into (agree, calls compared, first mismatch).
 
     Args:
         rows (list[dict]): replay rows (see replay).
         n (int): how many calls were sent.
         timed_out (bool): the whole replay was killed at its time limit.
+        died (str | None): how the replay process ended when a signal ended it or its launcher
+            (replay's third value); None = unknown (os._exit, an exception that ended it...).
+            Set while every call agreed, it still means disagreement: the body signalled its
+            parent (the launcher), and the replay could only finish because the kill came late.
 
     Returns:
         tuple[bool | None, int, str | None]: agree is None if no call could be compared.
@@ -868,13 +905,16 @@ def verdict(rows: list[dict], n: int, timed_out: bool) -> tuple[bool | None, int
     compared = 0
     for i in range(n):
         if i >= len(rows):  # the process died, or was killed, during call i
-            why = "the replay hit its time limit" if timed_out else "the replay process died (os._exit, a crash)"
+            why = ("the replay hit its time limit" if timed_out else
+                   f"the replay process died ({died or 'os._exit, a crash'})")
             return False, compared, f"call {i + 1}/{n}: {why}"
         if rows[i]["status"] == "unloadable":
             continue  # its arguments do not load here: says nothing about the body
         compared += 1
         if rows[i]["status"] != "agree":
             return False, compared, f"call {i + 1}/{n}: {rows[i]['detail']}"
+    if died is not None:
+        return False, compared, f"the replay process died after its last call ({died})"
     return (True if compared else None), compared, None
 
 
@@ -901,10 +941,10 @@ def check(task: Task, body: str, folder: Path = CALLS) -> dict:
     if not rec["calls"]:
         return {"agree": None, "n_calls": 0, "mismatch": None, "reason": rec["reason"]}
     try:
-        rows, timed_out = replay(task, reward.normalize_body(body), rec, rec["calls"])
+        rows, timed_out, died = replay(task, reward.normalize_body(body), rec, rec["calls"])
     except ValueError as e:  # the candidate file is not valid Python
         return {"agree": False, "n_calls": 0, "mismatch": f"the file does not parse: {e}", "reason": None}
-    agree, compared, mismatch = verdict(rows, len(rec["calls"]), timed_out)
+    agree, compared, mismatch = verdict(rows, len(rec["calls"]), timed_out, died)
     return {"agree": agree, "n_calls": compared, "mismatch": mismatch,
             "reason": "no recorded call could be loaded" if agree is None else None}
 
@@ -929,6 +969,40 @@ def validity(rec: dict | None) -> tuple[bool, str | None]:
     if rec["oracle_valid"]:
         return True, None
     return False, "pass agrees" if (rec["pass_check"] or {}).get("agree") else "pass check gave no verdict"
+
+
+def call_test_files(call: dict) -> list[str]:
+    """The test files whose tests made a recorded call, sorted ([] if unknown).
+
+    Args:
+        call (dict): a call of a record; a version-2 record has no "tests" (unknown).
+
+    Returns:
+        list[str]: e.g. ["tests/test_a.py", "tests/test_b.py"] for a call made by
+        "tests/test_a.py::test_x" and "tests/test_b.py::T::test_y".
+    """
+    return sorted({test.split("::")[0] for test in call.get("tests") or [] if test})
+
+
+def file_split(rec: dict) -> dict:
+    """How a record's calls spread over test files, for a reward / held-out split by file.
+
+    Args:
+        rec (dict): a record.
+
+    Returns:
+        dict: known (every call has its tests: a version-3 record), files (the distinct test
+        files of its calls), own (file -> how many calls ONLY that file makes: the calls a split
+        by file can put on one side without the other side seeing them).
+    """
+    calls = rec.get("calls") or []
+    known = rec.get("format", 0) >= 3 and all("tests" in call for call in calls)
+    own: Counter = Counter()
+    for call in calls:
+        if len(files := call_test_files(call)) == 1:
+            own[files[0]] += 1
+    files = sorted({f for call in calls for f in call_test_files(call)})
+    return {"known": known, "files": files, "own": dict(own)}
 
 
 def task_of(row: dict) -> Task:
@@ -975,6 +1049,15 @@ def summary_lines(records: list[dict]) -> list[str]:
     verdicts = Counter(validity(r)[1] for r in records)
     lines.append(f"  oracle valid (it disagrees with `pass`): {verdicts.pop(None, 0)}/{len(records)} tasks"
                  + "".join(f"; {k} {why}" for why, k in verdicts.most_common()))
+    valid = [r for r in records if validity(r)[0]]
+    split = [file_split(r) for r in valid]
+    known = [s for s in split if s["known"]]
+    if known:  # version-3 records: each call knows the tests that made it
+        two = sum(1 for s in known if len(s["files"]) >= 2)
+        own = sum(1 for s in known if sum(1 for k in s["own"].values() if k) >= 2)
+        lines.append(f"  test files (oracle-valid tasks whose calls know their tests: {len(known)}/{len(valid)}): "
+                     f"{two} with calls from >= 2 test files, {own} with >= 2 files that each make a call "
+                     "no other file makes (splittable into reward / held-out calls by file)")
     return lines
 
 
@@ -1003,7 +1086,8 @@ def main(argv: list[str] | None = None) -> None:
     tasks = sorted((task_of(r) for r in rows), key=lambda t: hashlib.sha256(t.task_id.encode("utf-8")).hexdigest())
 
     if not args.summary_only:
-        todo = [t for t in tasks if args.force or load_record(t.task_id, folder) is None][:args.limit]
+        todo = [t for t in tasks if args.force or (old := load_record(t.task_id, folder)) is None
+                or old["format"] < FORMAT][:args.limit]
         print(f"{len(tasks)} usable tasks, {len(todo)} to record now, {args.workers} at a time", flush=True)
         t0, done, failed = time.monotonic(), 0, 0
         # Threads are enough: each job waits on its own subprocesses.

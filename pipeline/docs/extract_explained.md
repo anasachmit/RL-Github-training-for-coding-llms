@@ -152,7 +152,7 @@ it must not change.
 **Purpose:** run a command with secret-looking environment variables removed, and a time limit.
 
 **Signature:**
-`run(cmd: list[str], cwd: Path | None = None, timeout: int = 600, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess`;
+`run(cmd: list[str], cwd: Path | None = None, timeout: int = 600, extra_env: dict[str, str] | None = None, limits: sandbox.Limits = sandbox.NO_LIMITS) -> subprocess.CompletedProcess`;
 raises `subprocess.TimeoutExpired` after `timeout` seconds.
 
 **Example:**
@@ -170,7 +170,13 @@ raises `subprocess.TimeoutExpired` after `timeout` seconds.
    `GITHUB_TOKEN`, `OPENAI_API_KEY`.
 2. Set `PYTHONDONTWRITEBYTECODE=1` (no `__pycache__` folders written into the checkout), then add
    `extra_env`.
-3. `subprocess.run(..., capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)`.
+3. `sandbox.run_captured(cmd, cwd, env, timeout, limits)`: the same result as
+   `subprocess.run(..., capture_output=True, text=True, encoding="utf-8", errors="replace",
+   timeout=timeout)`, but the command runs under `sandbox.py`'s launcher, in its own session, and
+   its whole process group is killed at the end (see `docs/sandbox_explained.md`). The runs of the
+   repo's tests (B1's coverage run, B4's original and stub runs) pass `limits=sandbox.LIMITS`
+   (4 GiB per process, 256 more processes, 1 GiB files); `git` and `uv` keep the default
+   `NO_LIMITS`.
 
 **Why:**
 
@@ -182,6 +188,10 @@ raises `subprocess.TimeoutExpired` after `timeout` seconds.
 - **`errors="replace"`:** a test printing bytes that are not UTF-8 would otherwise crash the
   whole pipeline while decoding its output.
 - **Always a timeout:** a test that hangs must not block the pipeline forever.
+- **Through the sandbox (2026-12-22):** `subprocess.run` killed only the command at its time
+  limit; a process the tests had started lived on. And B4's `pass` stub can turn a test into an
+  endless loop that fills the memory (a scoring run did exactly that and took WSL down). Now the
+  whole group dies, and the memory limit stops the loop with `MemoryError`.
 
 **Tests:** `test_run_removes_secrets_and_adds_extra_env`.
 

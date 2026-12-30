@@ -3,6 +3,11 @@
 > Status: **pilot step 2 complete**: record, check, the command line, the src-layout proof, the
 > worked example and the quiz. Then **oracle validity**: recording also replays `pass`, and
 > `oracle_valid` (record format 2) says whether the oracle can tell `pass` from the original.
+> **Hardened 2026-12-22:** the recording and every replay run through `sandbox.py` (launcher,
+> limits, group kill); a replay ended by a signal, or whose launcher was killed, disagrees, and
+> the mismatch says why. Then **record format 3**: each recorded call keeps the ids of the tests
+> that made it (`tests`), so that a task's calls can later be split by test file into a reward
+> set and a held-out set (`file_split`); version-2 records are still read.
 
 ## 1. Overview
 
@@ -48,13 +53,15 @@ env of the corpus is 3.12).
 **One record** (the toy task `mean`):
 
 ```
-{"format": 2, "task_id": "toy__minicalc:minicalc/stats.py:mean@L3", "qualname": "mean",
+{"format": 3, "task_id": "toy__minicalc:minicalc/stats.py:mean@L3", "qualname": "mean",
  "file_path": "minicalc/stats.py", "firstlineno": 1, "module": "minicalc.stats",
  "sys_path": [".", "tests"], "oracle_valid": True,
  "pass_check": {"agree": False, "n_calls": 1, "mismatch": "call 1/2: returned 2.0 in the original, None here"},
  "calls": [{"args": b"<pickle of (([1, 2, 3],), {})>", "outcome": ("return", b"<pickle of 2.0>"),
-            "effects": b"<pickle of (([1, 2, 3],), {})>", "seconds": 1.2e-06},
-           {"args": b"<pickle of (([],), {})>", "outcome": ("raise", "builtins.ValueError"), ...}],
+            "effects": b"<pickle of (([1, 2, 3],), {})>", "seconds": 1.2e-06,
+            "tests": ["tests/test_stats.py::test_mean"]},
+           {"args": b"<pickle of (([],), {})>", "outcome": ("raise", "builtins.ValueError"), ...,
+            "tests": ["tests/test_stats.py::test_mean_empty"]}],
  "stats": {"n_seen": 2, "n_unpicklable": 0, "n_large": 0, "n_duplicate": 0, "n_errors": 0,
            "n_unloadable": 0, "n_unstable": 0, "n_kept": 2},
  "reason": None}
@@ -92,7 +99,8 @@ a reward run, which starts pytest.
 | name | value | meaning |
 |---|---|---|
 | `CALLS` | `data/calls` | where the records go |
-| `FORMAT` | 2 | layout version (2 added `oracle_valid` and `pass_check`); a file of another version counts as "not recorded" |
+| `FORMAT` | 3 | layout version written now (2 added `oracle_valid` and `pass_check`; 3 added each call's `tests`) |
+| `READABLE` | (2, 3) | versions `load_record` returns (`check` needs no `tests`); another counts as "not recorded", and `main` records again anything below `FORMAT` |
 | `MAX_CALLS` | 50 | distinct calls kept per task |
 | `MAX_ATTEMPTS` | 1000 | calls whose arguments the recorder pickles before it gives up (a function called 100 000 times with the same 3 inputs) |
 | `MAX_PICKLE` | 1 MB | arguments or results larger than this are skipped and counted (`n_large`) |
@@ -118,7 +126,14 @@ that records the calls of one function while the tests run.
   `**kwargs` as keywords. `snapshot` pickles them immediately. A pickle is a deep copy of the
   current state, which is the point: the function may modify its arguments.
 - **One call per input.** A call whose pickled arguments were already seen is counted as a
-  duplicate (`n_duplicate`) and skipped. The same inputs would give the same check.
+  duplicate (`n_duplicate`) and skipped. The same inputs would give the same check. The test
+  that made the duplicate is still noted (below), also after `MAX_CALLS` distinct inputs were
+  kept (pickling stops only at `MAX_ATTEMPTS`).
+- **Which test made it.** `pytest_runtest_logstart` and `pytest_runtest_logfinish` (pytest hooks
+  of the plugin) keep the id of the test running now, from the start of its setup to the end of
+  its teardown. Each distinct input keeps the list of every test that made it, in the order they
+  ran (`None` for a call made outside any test: at collection, or by a session fixture's
+  teardown). At the end each kept call gets that list as `tests`.
 - **The end of a call.** `PY_RETURN` gives the value and `PY_UNWIND` gives the exception that
   leaves the function. `finish` pickles the result, records the exception's type
   (`builtins.ValueError`), and pickles the arguments again: their state after the call (the
@@ -241,14 +256,21 @@ fail every later check, and the oracle would blame correct answers.
 **Why the guard:** the same isolation check as `reward.py`. If the tests imported the original
 checkout, the calls came from the wrong file.
 
+**How it runs:** through `sandbox.run`, like the reward's pytest (see
+`docs/sandbox_explained.md`): a launcher in its own session, memory/process/file-size limits,
+the whole process group killed at the end.
+
 **Returns** `(payload, None)` or `(None, why)`: a timeout, a run that died before the session
 ended, an isolation problem, or Python older than 3.12.
 
 ### `replay`
 
-**Purpose:** `replay(task, body, meta, calls) -> (rows, timed_out)`. It runs the replay script
-on a fresh copy with `body` in the hole. Each call gets its own time limit (`call_limit`); the
-whole run gets `REPLAY_OVERHEAD` plus their sum.
+**Purpose:** `replay(task, body, meta, calls) -> (rows, timed_out, died)`. It runs the replay
+script on a fresh copy with `body` in the hole, through `sandbox.run`. Each call gets its own time
+limit (`call_limit`); the whole run gets `REPLAY_OVERHEAD` plus their sum. `died` is
+`sandbox.Outcome.reason` when a signal ended the replay process or its launcher (for example
+"the sandbox's launcher was killed by SIGTERM ..."), `None` otherwise (and after a timeout, which
+`timed_out` already reports).
 
 ### `record_calls`, `write_record`, `load_record`, `record`
 
@@ -284,23 +306,54 @@ or a module global (`write_json`, `remember`), or calls whose inputs never reach
 
 - **`write_record`:** pickles the record to a temporary file and renames it. A killed run never
   leaves half a file.
-- **`load_record`:** returns `None` if the file is missing or has another `FORMAT`. The file
-  holds only builtins (the arguments stay pickled bytes inside it), so loading it runs no repo
-  code.
+- **`load_record`:** returns `None` if the file is missing or its version is not in `READABLE`.
+  Version 2 (the 1.5B pilot's `data/calls`) has no `tests`; `check` does not need them, so the
+  pilot's records keep working. The file holds only builtins (the arguments stay pickled bytes
+  inside it), so loading it runs no repo code.
 
 **Tests:** `test_the_target_agrees_on_every_recorded_call` (with its `pass_check`),
 `test_an_oracle_that_cannot_tell_pass_from_the_original_is_not_valid` (`remember`, which only
 appends to a module list),
 `test_calls_with_unpicklable_arguments_are_skipped_and_counted` (a lambda argument),
 `test_arguments_that_do_not_unpickle_are_counted_apart` (an exception argument),
-`test_unstable_calls_are_dropped` (`time.time_ns()`).
+`test_unstable_calls_are_dropped` (`time.time_ns()`),
+`test_each_call_knows_the_tests_that_made_it` (a second test file repeats one input and adds one),
+`test_version_2_records_are_still_checked_then_recorded_again`.
+
+### `call_test_files` and `file_split`
+
+**Purpose:** prepare the split of a task's calls into a **reward set** and a **held-out
+evaluation set** by test file: the reward could use the calls of some test files, and the calls of
+the others would check, after training, whether the model learned the function or only those tests.
+
+- `call_test_files(call)`: the sorted test files (`tests/test_a.py`, the part of each test id
+  before `::`) whose tests made the call; `[]` if unknown (version 2) or made outside any test.
+- `file_split(rec)`: `known` (a version-3 record), `files` (the distinct test files of its calls),
+  `own` (file -> how many calls ONLY that file makes). A call made by two files cannot go to one
+  side of a split without the other side seeing its input.
+
+**`summary_lines`** adds, for version-3 records: how many oracle-valid tasks have calls from at
+least 2 test files, and how many have at least 2 files that each make a call no other file makes.
+
+**On the 544 pilot tasks** (recorded again in `data/calls_tests`, so that the pilot's `data/calls`
+stays as it was): 371 tasks are oracle-valid (373 in `data/calls`: recording runs the stability and
+`pass` replays again, and 2 tasks valid there are not valid here); their test files per task: 1 file 243 tasks, 2 files 71,
+3 files 26, 4 or more 31. **128 valid tasks have calls from at least 2 test files**; 104 of them
+have at least 2 files that each own a call, which a split by file can use. Of their 3798 calls,
+95 are made by 2 or more files and 3 outside any test.
+
+**Tests:** `test_test_files_and_file_split`, `test_each_call_knows_the_tests_that_made_it`.
 
 ### `verdict` and `check`
 
-**`verdict(rows, n, timed_out)`** goes through the n calls in order:
-- a missing row means the process died or was killed during that call: `agree = False`;
+**`verdict(rows, n, timed_out, died=None)`** goes through the n calls in order:
+- a missing row means the process died or was killed during that call: `agree = False`, with
+  "the replay process died (<died>)", or "(os._exit, a crash)" when `died` is `None`;
 - an `unloadable` call is skipped: it says nothing about the body;
 - the first `mismatch` gives `agree = False`;
+- every call agreed but `died` is set: `agree = False`, "the replay process died after its last
+  call (<died>)". The body signalled its parent (the launcher), and the replay only finished
+  because the group kill came a few milliseconds late: the same rule as the reward;
 - if no call could be compared, `agree` is `None`.
 
 **`check(task, body)`:**
@@ -312,15 +365,19 @@ appends to a module list),
 - A body that loops forever: the per-call alarm on Linux, the whole-replay limit everywhere.
 - `os._exit`: the process dies.
 - `sys.exit()`: recorded as raising `builtins.SystemExit`.
+- `os.killpg(0, SIGTERM)`, `os.kill(os.getppid(), SIGTERM or SIGKILL)`: the launcher dies, never
+  the scorer; the mismatch names the signal.
+- An endless `append`: `MemoryError` at the memory limit, recorded as the call's exception.
 
-All three give `agree = False`.
+All of them give `agree = False`.
 
 **Tests:** `test_verdict`, `test_a_mutant_that_changes_a_returned_value_disagrees`,
 `test_log_call_pass_stub_gets_the_reward_but_disagrees`,
 `test_the_arguments_state_after_the_call_is_compared`,
 `test_async_functions_decorators_and_keyword_arguments`,
 `test_check_without_a_record_and_with_a_body_that_does_not_parse`,
-`test_a_body_that_never_returns_or_kills_the_replay_disagrees`.
+`test_a_body_that_never_returns_or_kills_the_replay_disagrees`,
+`test_a_body_that_signals_its_parent_or_group_only_ends_its_replay` (Linux).
 
 ### `validity`
 
@@ -348,13 +405,14 @@ python3 oracle.py [--tasks data/exercises.jsonl] [--calls-dir data/calls] [--wor
 ```
 
 `main` records every usable exercise (one whose original code passed in the sandbox) that has
-no record yet, in sha256 order of the ids. It runs `--workers` at a time on threads, which is
+no record yet, or one of a version below `FORMAT`, in sha256 order of the ids. It runs `--workers` at a time on threads, which is
 enough because each job waits on its own subprocesses. It prints one line per task, with `valid` or `NOT valid: <why>`, then `summary_lines`:
 - the share of tasks with at least one stable call (the oracle's coverage);
 - calls kept per task;
 - where the other calls went;
 - the reasons for tasks without calls;
-- how many tasks have a valid oracle, and why the others do not.
+- how many tasks have a valid oracle, and why the others do not;
+- for version-3 records, the test files of the valid tasks (see `file_split`).
 
 A task that raises (a moved checkout) is printed as `ERROR` and retried on the next run.
 `--force` records again.

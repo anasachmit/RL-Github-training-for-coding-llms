@@ -4,7 +4,13 @@
 > Then: the false-positive rate only on oracle-valid tasks, breakdowns by prompt format, and the
 > share of completions cut at `max_tokens`. After the Kaggle trial: output files named after the
 > completions' model (several models never overwrite each other), `p_hat` by hole size, and "no
-> usable code" by format and finish reason.
+> usable code" by format and finish reason. **2026-12-22:** every pytest and replay process runs
+> through `sandbox.py`: an answer that loops, eats memory, forks or signals its parent costs its own
+> reward (0, with `info.reward.sandbox` saying why), never the run. Then: the false-positive rate
+> by probe status x Q_raw quartile (one table) and by hole size; the causes of "no usable code"
+> (`prompts.no_code_cause`) with examples; and each rollout keeps the sha256 of its completion
+> (`text_sha`): a run refuses to resume over rollouts made from other completions (it happened:
+> 20 trial tasks were never scored on the full run's completions, see `docs/oracle_audit.md`).
 
 ## 1. Overview
 
@@ -19,8 +25,9 @@ The Kaggle notebook returns raw completions. `score_completions.py` turns each o
   computed **only on oracle-valid tasks**: those whose oracle disagrees with B4's `pass` stub
   (`oracle.validity`). Elsewhere the oracle's "agree" means nothing. The excluded tasks are
   counted by reason ("no stable calls", "pass agrees", ...). Reported overall, by quartile of
-  the task's `Q_raw` (mutation score), by probe status (whether some probe fools the task) and by
-  prompt format. If `Q_raw` and the probes are good predictors, the rate should be higher in the
+  the task's `Q_raw` (mutation score), by probe status (whether some probe fools the task), by
+  prompt format, by hole size, and in one table by probe status x `Q_raw` quartile (with the
+  counts in each cell). If `Q_raw` and the probes are good predictors, the rate should be higher in the
   low quartiles and where a probe passes, and they could be used to filter tasks.
 - **By prompt format** (`fim` / `chat`, from the prompts file): `p_hat` and the learnable share,
   to see whether the base model does better with one presentation.
@@ -29,7 +36,9 @@ The Kaggle notebook returns raw completions. `score_completions.py` turns each o
 - **Cut completions**: the share with `finish_reason == "length"` (cut at `max_tokens`), overall
   and per format. A high share means `max_tokens` is too small or the model rambles.
 - **No usable code**: completions `extract_body` could not turn into a body, by format, by finish
-  reason, and by both (`fim / length`, ...).
+  reason, and by both (`fim / length`, ...); and why (`prompts.no_code_cause`: empty, only an
+  echo of the prompt, only comments, unfinished, not Python, syntax error), with up to 3
+  examples per group, one per cause, the most common first.
 
 **One run per model.** The notebook names its output after the model it ran
 (`completions_Qwen2.5-Coder-3B.jsonl`). `--completions` takes that file, and the rollouts and the
@@ -51,12 +60,14 @@ depend on the model).
 
 | file | content |
 |---|---|
-| `data/rollouts_<model>.jsonl` | one line per completion: `task_id`, `i`, `body`, `reward`, `oracle_agree` (True / False / None), `finish_reason`, `info` |
+| `data/rollouts_<model>.jsonl` | one line per completion: `task_id`, `i`, `body`, `reward`, `oracle_agree` (True / False / None), `finish_reason`, `text_sha` (the first 16 hex digits of the sha256 of the completion's text), `info` |
 | `data/pilot_summary_<model>.json` | the summary (below) |
 | `data/debug/score_errors.jsonl` | tasks that failed (retried next run) |
 
 `info = {"reward": reward.score's info (pytest output cut to 500 characters),
-"oracle": {"n_calls", "mismatch", "reason"}}`.
+"oracle": {"n_calls", "mismatch", "reason"}}`. `info.reward.sandbox` is `None` when pytest ended
+by itself, else why not: "time limit reached (60 s): ...", "the command was killed by SIGSEGV",
+"the sandbox's launcher was killed by SIGTERM before the command ended: ..." (reward 0).
 
 **Data flow:**
 
@@ -91,7 +102,10 @@ depend on the model).
 
 **Tests:** `test_output_names_come_from_the_completions_file`.
 
-### `compact` and `score_task`
+### `text_sha`, `compact` and `score_task`
+
+`text_sha(text)`: the first 16 hex digits of the sha256 of a completion's text, stored in its
+rollout so that a later run can tell which completion a rollout was made from.
 
 **Purpose:** `score_task(row, spec, completions, calls_dir, oracle_mode="all") -> [rollout]`. It
 scores every completion of one task; this is what a worker process runs.
@@ -101,7 +115,7 @@ scores every completion of one task; this is what a worker process runs.
 2. `extract_body` for each completion.
 3. For each **distinct** body, in order: `reward.score` with `exercise_timeout(task)` (the probes'
    and mutants' limit), then `oracle.check` (with `--oracle rewarded`, only if the reward is 1).
-4. One rollout per completion, sharing its twin's results.
+4. One rollout per completion, sharing its twin's results, with its `text_sha`.
 
 **Why distinct bodies:** at temperature 1 a small model often writes the same answer several times
 in a group. Each distinct body costs one pytest run and one replay.
@@ -122,7 +136,19 @@ cache would keep every info it ever computed.
   are counted by reason: the task is not in the prompts file (no spec), not in the exercises
   file, or unusable (the original code fails in the sandbox).
 
-**Tests:** `test_group_completions`, `test_make_jobs_skips_what_cannot_be_scored`.
+- **`stale_rollouts(rollouts, completions, specs, exercises)`:** the `(task_id, i)` of the
+  rollouts NOT made from the completion now in the file: a `text_sha` that differs; for an older
+  rollout without `text_sha`, a body other than what `extract_body` gives for the completion
+  now. `main` stops with an error if there is any.
+
+**Why `stale_rollouts`:** resuming is keyed on `(task_id, i)`, and two sampling runs reuse the same
+keys. On 2026-12-22 the rollouts of a 20-prompt trial were still in the file when the full run
+started: the full run took those 20 tasks for done, and the pilot's numbers mixed in 160
+rollouts of other completions (9 of the tasks even had chat prompts). Re-extracting the bodies
+found 149 that differ, all in those 20 tasks.
+
+**Tests:** `test_group_completions`, `test_make_jobs_skips_what_cannot_be_scored`,
+`test_text_sha_and_stale_rollouts`, `test_main_refuses_rollouts_of_other_completions`.
 
 ### `run`
 
@@ -135,13 +161,31 @@ per task, how many completions got reward 1 and how many of those the oracle con
 work are pure Python, and each worker waits on its own pytest and replay processes.
 `--workers 8` means at most 8 tasks at a time, each running one subprocess at a time.
 
+**Why a misbehaving answer cannot stop the run:** pytest and the oracle's replay are never the
+worker's children: `sandbox.run` puts a launcher, in its own session, in between. An answer that
+calls `os.kill(os.getppid(), SIGKILL)` or `os.killpg(0, SIGTERM)` kills that launcher, and the
+worker records reward 0 with the reason. Memory, process and file-size limits stop the endless
+`append` loop that, on 2026-12-22, grew one pytest process to 11 GB: the kernel's out-of-memory
+kill then took the whole WSL distribution down (the scorer was "Terminated", the terminal closed)
+on the last task of the 1.5B run, `mccarbon ... _combo_components@L104`.
+
 **Tests:** `test_main_scores_every_completion_with_reward_and_oracle`,
 `test_a_failing_task_is_logged_and_retried`, `test_worker_pool_gives_the_same_rollouts` (Linux:
-2 workers give the same rollouts as 1).
+2 workers give the same rollouts as 1), `test_misbehaving_answers_never_stop_the_scorer` (Linux,
+in this process and in a pool of 2: `killpg(0, SIGTERM)`, `kill(getppid(), SIGTERM)`,
+`kill(getppid(), SIGKILL)` and an endless loop each give reward 0 with their reason and an oracle
+disagreement; no task error, no broken pool; the right answer next to them still gets 1).
 
-### `p_hat_histogram`, `p_hat_stats`, `length_share`, `size_bucket`, `empty_share`, `p_hat_by_size`, `rate`, `quartile_label`, `summarize`, `summary_lines`
+### `p_hat_histogram`, `p_hat_stats`, `length_share`, `size_bucket`, `empty_share`, `p_hat_by_size`, `rate`, `quartile_label`, `probe_status`, `no_code_causes`, `summarize`, `summary_lines`, `joint_table`
 
-**`summarize(rollouts, exercises, validity=None, formats=None)` returns:**
+**`probe_status(exercise)`:** "some probe passes" if a probe earns reward 1, else "no probe passes".
+
+**`no_code_causes(rollouts, completions, specs, exercises)`:** for each rollout with an empty body
+whose completion, spec and exercise are known: `{"cause", "detail", "text"}` from
+`prompts.no_code_cause` (the text is the completion's first 300 characters). `main` computes it
+from the completions file (it is skipped if that file is missing).
+
+**`summarize(rollouts, exercises, validity=None, formats=None, causes=None)` returns:**
 
 | key | meaning |
 |---|---|
@@ -152,12 +196,16 @@ work are pure Python, and each worker waits on its own pytest and replay process
 | `p_hat.by_size` | `p_hat_stats` per hole size bucket (`size_bucket` of the exercise's `n_target_lines`) |
 | `p_hat.by_format` | the same per prompt format, plus that format's `length_share` and its own `by_size` |
 | `no_usable_code` | `empty_share` (`n`, `n_empty`, `share_empty`) overall, `by_format`, `by_finish_reason` (`unknown` when the completions had none) and `by_format_and_finish_reason` (keys like `fim / length`) |
+| `no_usable_code.by_cause` | with `causes`: `fim / stop` -> cause -> count, the most common first |
+| `no_usable_code.examples` | with `causes`: `fim / stop` -> up to 3 `{"task_id", "i", "cause", "detail", "text"}`: one of each cause, the most common first (in task id order), then others |
 | `oracle_validity` | `n_valid`, `excluded` (tasks per reason), `n_rewarded_excluded` (reward-1 completions left out) |
 | `q_raw_quartile_bounds` | five numbers of `Q_raw` over the **valid** tasks |
 | `false_positives.overall` | `rate` of the reward-1 completions of valid tasks |
 | `false_positives.by_q_quartile` | the same per quartile: `Q1` = the lowest `Q_raw` (`q <= p25`), ..., `Q4`; `Q_raw unknown` |
 | `false_positives.by_probe` | `some probe passes` / `no probe passes` |
 | `false_positives.by_format` | `fim` / `chat` (`unknown` if the task is not in the prompts file) |
+| `false_positives.by_size` | per hole size bucket, in `SIZE_BUCKETS` order |
+| `false_positives.by_probe_and_q` | probe status -> quartile -> `rate`: the joint table |
 
 `validity` maps each task to `oracle.validity(load_record(...))`. `main` builds it from the calls
 folder; a task missing from it counts as "not recorded". `None` (used by nothing but tests)
@@ -175,9 +223,26 @@ holds about a quarter of the tasks the rate is computed on.
 usable was recorded). Counting it as "agrees" would lower the rate artificially, and as
 "disagrees" would raise it. `n_rewarded - n_with_verdict` shows how much the oracle cannot see.
 
+**`joint_table(by_probe_and_q)`:** the printed table: one row per probe status, one column per
+quartile, each cell `rate % (disagree/with a verdict)`, `-` where no rewarded completion falls.
+The 1.5B pilot (after the correction of the 20 trial tasks):
+
+```
+  false positives by probe status x Q_raw quartile (disagree / with a verdict):
+                                     Q1               Q2               Q3               Q4
+    no probe passes        26 % (18/69)      18 % (6/33)      24 % (5/21)     28 % (11/40)
+    some probe passes     59 % (72/123)     30 % (17/56)      60 % (6/10)       38 % (3/8)
+```
+
+**Why a joint table:** probe status and `Q_raw` are correlated (a task a probe fools often has few
+mutants killed). The two one-way breakdowns cannot say whether `Q_raw` still predicts the rate
+once the probe status is known; the table can, and its counts show which cells are too small to
+read (Q3 and Q4 of "some probe passes").
+
 **Tests:** `test_p_hat_histogram`, `test_rate`, `test_quartile_label`, `test_size_bucket`,
 `test_summarize_and_summary_lines` (an excluded task's disagreement is not counted; the format,
 size, cut-completion and no-usable-code breakdowns),
+`test_joint_table_and_fpr_by_hole_size`, `test_no_usable_code_by_cause`,
 `test_without_records_every_task_counts_as_not_recorded`.
 
 ### `main`
@@ -190,8 +255,10 @@ python3 score_completions.py [--completions data/completions_<model>.jsonl]
                              [--workers 4] [--oracle all|rewarded] [--summary-only]
 ```
 
-It scores what is not done yet, then prints the summary of the **whole** rollouts file and writes
-it to `--summary`.
+It checks that the rollouts already written were made from the completions now in the file
+(`stale_rollouts`; it stops with an error otherwise), scores what is not done yet, then prints the
+summary of the **whole** rollouts file and writes it to `--summary`. The causes of "no usable
+code" are computed from the completions file (also with `--summary-only`).
 
 **Tests:** `test_main_scores_every_completion_with_reward_and_oracle` (the derived file names, and resuming),
 `test_oracle_only_on_rewarded_completions`, `test_missing_inputs`.
@@ -244,10 +311,14 @@ that step. Only mixed groups give a gradient.
 **A4.** A task's rollouts are appended together, after the whole task is done. If the process dies
 during that write, some of its lines are in the file and the last one may be cut. `done_keys`
 drops the cut line, and `make_jobs` makes a job of the completions whose `(task_id, i)` is not in
-the file: only the missing ones are scored again.
+the file: only the missing ones are scored again. Before that, `stale_rollouts` checks that the
+rows already there were made from the completions now in the file (`text_sha`): a resume over
+another sampling run's rollouts stops with an error instead of keeping them silently.
 
 **Q5.** Why report the false-positive rate by `Q_raw` quartile and by probe status?
 **A5.** `Q_raw` and the probes are cheap, model-free measures computed before training. If the
 rate is clearly higher in the low-`Q_raw` quartile or where a probe passes, they predict reward
 hacking and can be used to filter or down-weight exercises. If not, they are not worth using as
-filters.
+filters. The joint table shows whether each one still predicts the rate when the other is fixed:
+on the 1.5B pilot, "some probe passes" doubles the rate in Q1 (59 % against 26 %), while `Q_raw`
+alone separates little among tasks no probe fools (18-28 %).

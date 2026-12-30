@@ -26,11 +26,12 @@ import reward
 from corpus import read_jsonl
 from extract import Task
 from holes import iter_functions, parse
-from oracle import (REPLAY_SOURCE, calls_path, check, function_info, load_record, record, relative_sys_path,
-                    summary_lines, validity, verdict)
-from test_extract import LOG, MEAN_TARGET, MEAN_TASK, STATS, git_track, make_minicalc
+from oracle import (REPLAY_SOURCE, calls_path, check, file_split, function_info, load_record, record,
+                    relative_sys_path, summary_lines, call_test_files, validity, verdict, write_record)
+from test_extract import LOG, MEAN, MEAN_EMPTY, MEAN_TARGET, MEAN_TASK, STATS, git_track, make_minicalc
 from test_mutants import fresh  # noqa: F401 - fixture: empty caches, sandboxes in tmp_path
 from test_reward import needs_reportlog, use_this_python
+from test_sandbox import needs_linux
 
 MISC = '''import time
 
@@ -256,18 +257,22 @@ def test_relative_sys_path(tmp_path: Path) -> None:
     assert relative_sys_path(None, copy) == []
 
 
-@pytest.mark.parametrize(("rows", "n", "timed_out", "expected"), [
-    ([{"status": "agree"}, {"status": "agree"}], 2, False, (True, 2, None)),
-    ([{"status": "agree"}, {"status": "mismatch", "detail": "x"}], 2, False, (False, 2, "call 2/2: x")),
-    ([{"status": "unloadable", "detail": "?"}, {"status": "agree"}], 2, False, (True, 1, None)),
-    ([{"status": "unloadable", "detail": "?"}], 1, False, (None, 0, None)),
-    ([{"status": "agree"}], 2, False, (False, 1, "call 2/2: the replay process died (os._exit, a crash)")),
-    ([], 1, True, (False, 0, "call 1/1: the replay hit its time limit")),
-    ([{"status": "load_error", "detail": "ImportError: x"}], 3, False,
+@pytest.mark.parametrize(("rows", "n", "timed_out", "died", "expected"), [
+    ([{"status": "agree"}, {"status": "agree"}], 2, False, None, (True, 2, None)),
+    ([{"status": "agree"}, {"status": "mismatch", "detail": "x"}], 2, False, None, (False, 2, "call 2/2: x")),
+    ([{"status": "unloadable", "detail": "?"}, {"status": "agree"}], 2, False, None, (True, 1, None)),
+    ([{"status": "unloadable", "detail": "?"}], 1, False, None, (None, 0, None)),
+    ([{"status": "agree"}], 2, False, None, (False, 1, "call 2/2: the replay process died (os._exit, a crash)")),
+    ([], 1, False, "the command was killed by SIGSEGV",  # sandbox.Outcome.reason, when there is one
+     (False, 0, "call 1/1: the replay process died (the command was killed by SIGSEGV)")),
+    ([{"status": "agree"}], 1, False, "the sandbox's launcher was killed by SIGTERM",  # every call done
+     (False, 1, "the replay process died after its last call (the sandbox's launcher was killed by SIGTERM)")),
+    ([], 1, True, None, (False, 0, "call 1/1: the replay hit its time limit")),
+    ([{"status": "load_error", "detail": "ImportError: x"}], 3, False, None,
      (False, 0, "cannot load the function: ImportError: x")),
 ])
-def test_verdict(rows: list[dict], n: int, timed_out: bool, expected: tuple) -> None:
-    assert verdict(rows, n, timed_out) == expected
+def test_verdict(rows: list[dict], n: int, timed_out: bool, died: str | None, expected: tuple) -> None:
+    assert verdict(rows, n, timed_out, died) == expected
 
 
 class Plain:
@@ -345,6 +350,18 @@ def test_summary_lines() -> None:
     assert "calls seen 9: duplicate 5, unpicklable 0, large 0, unloadable 0, unstable 0, kept 4" in lines[2]
     assert lines[3] == "  no call: 1 x generator function"
     assert lines[4] == "  oracle valid (it disagrees with `pass`): 1/2 tasks; 1 no stable calls"
+    assert len(lines) == 5  # no test-file line: these records do not know their calls' tests
+
+
+def test_test_files_and_file_split() -> None:
+    assert call_test_files({"tests": ["tests/a.py::t", "tests/b.py::C::t", "tests/a.py::u", None]}) == [
+        "tests/a.py", "tests/b.py"]  # None: a call made outside any test
+    assert call_test_files({"tests": []}) == call_test_files({}) == []  # unknown (a version-2 record)
+    rec = {"format": 3, "calls": [{"tests": ["tests/a.py::t"]}, {"tests": ["tests/a.py::u", "tests/b.py::v"]},
+                                  {"tests": ["tests/b.py::w"]}, {"tests": ["tests/b.py::v"]}]}
+    assert file_split(rec) == {"known": True, "files": ["tests/a.py", "tests/b.py"],
+                               "own": {"tests/a.py": 1, "tests/b.py": 2}}
+    assert file_split({"format": 2, "calls": [{}]})["known"] is False
 
 
 # ---------------------------------------------------------------- record and check on the toy repo
@@ -356,6 +373,7 @@ def test_the_target_agrees_on_every_recorded_call(toy: Path, fresh: Path) -> Non
     assert (rec["module"], rec["firstlineno"], rec["reason"]) == ("minicalc.stats", 1, None)
     assert [kind for kind, _ in (c["outcome"] for c in rec["calls"])] == ["return", "raise"]
     assert rec["calls"][1]["outcome"][1] == "builtins.ValueError"
+    assert rec["format"] == 3 and [c["tests"] for c in rec["calls"]] == [[MEAN], [MEAN_EMPTY]]
     assert rec["stats"]["n_kept"] == 2 and rec["stats"]["n_unstable"] == 0
     assert rec["oracle_valid"] is True and validity(rec) == (True, None)
     assert rec["pass_check"] == {"agree": False, "n_calls": 1,
@@ -473,6 +491,62 @@ def test_a_body_that_never_returns_or_kills_the_replay_disagrees(toy: Path, monk
     exiting = check(MEAN_TASK, "    import os\n    os._exit(0)\n")
     assert exiting == {"agree": False, "n_calls": 0, "reason": None,
                        "mismatch": "call 1/2: the replay process died (os._exit, a crash)"}
+
+
+@needs_reportlog
+@needs_linux
+@pytest.mark.parametrize(("attack", "name"), [("os.killpg(0, signal.SIGTERM)", "SIGTERM"),
+                                              ("os.kill(os.getppid(), signal.SIGTERM)", "SIGTERM"),
+                                              ("os.kill(os.getppid(), signal.SIGKILL)", "SIGKILL")])
+def test_a_body_that_signals_its_parent_or_group_only_ends_its_replay(toy: Path, attack: str, name: str) -> None:
+    # The replay runs under sandbox.py's launcher: the signal reaches the launcher, never pytest.
+    record(MEAN_TASK)
+    result = check(MEAN_TASK, f"    import os, signal\n    {attack}\n" + MEAN_TARGET)
+    assert result["agree"] is False
+    # Killed in call 1, or (a parent killed with SIGTERM) after its calls, before the group kill.
+    assert f"the replay process died (the sandbox's launcher was killed by {name}" in result["mismatch"] or \
+        f"the replay process died after its last call (the sandbox's launcher was killed by {name}" in result["mismatch"]
+
+
+TEST_MORE = '''from minicalc.stats import mean
+
+
+def test_mean_again():
+    assert mean([1, 2, 3]) == 2  # the same input as test_stats.py::test_mean
+    assert mean([4, 6]) == 5
+'''
+MORE = "tests/test_more.py::test_mean_again"
+
+
+@needs_reportlog
+def test_each_call_knows_the_tests_that_made_it(toy: Path) -> None:
+    (toy / "work" / "repos" / "toy__minicalc" / "tests" / "test_more.py").write_text(TEST_MORE, encoding="utf-8")
+    task = dataclasses.replace(MEAN_TASK, covering_tests=[MEAN, MEAN_EMPTY, MORE])
+    rec = record(task)
+    assert [c["tests"] for c in rec["calls"]] == [[MEAN, MORE], [MEAN_EMPTY], [MORE]]  # [1, 2, 3], [], [4, 6]
+    assert rec["stats"]["n_duplicate"] == 1 and rec["stats"]["n_kept"] == 3
+    assert file_split(rec) == {"known": True, "files": ["tests/test_more.py", "tests/test_stats.py"],
+                               "own": {"tests/test_stats.py": 1, "tests/test_more.py": 1}}
+    assert summary_lines([rec])[-1] == (
+        "  test files (oracle-valid tasks whose calls know their tests: 1/1): 1 with calls from >= 2 test "
+        "files, 1 with >= 2 files that each make a call no other file makes (splittable into reward / "
+        "held-out calls by file)")
+
+
+@needs_reportlog
+def test_version_2_records_are_still_checked_then_recorded_again(toy: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    old = record(MEAN_TASK)
+    old["format"] = 2
+    for call in old["calls"]:
+        del call["tests"]  # what the pilot's data/calls holds
+    write_record(old)
+    assert load_record(MEAN_TASK.task_id) == old
+    assert check(MEAN_TASK, MEAN_TARGET)["agree"] is True
+    (toy / "data" / "exercises.jsonl").write_text(json.dumps({**MEAN_TASK.to_dict(), "probes": {},
+                                                              "quality": {"k_cov": 6}}) + "\n", encoding="utf-8")
+    oracle.main(["--workers", "1"])
+    assert "1 usable tasks, 1 to record now" in capsys.readouterr().out
+    assert load_record(MEAN_TASK.task_id)["format"] == 3
 
 
 @needs_reportlog

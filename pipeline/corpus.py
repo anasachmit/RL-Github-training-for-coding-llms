@@ -34,6 +34,8 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+import sandbox
+
 DATA = Path("data")
 WORK = Path("work")  # clones and virtual environments (big, not versioned)
 
@@ -180,10 +182,17 @@ def cmd_search(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------- step 2-4: build
 
 def run(cmd: list[str], cwd: Path | None = None, timeout: int = 600) -> subprocess.CompletedProcess:
-    """Run a command with secrets removed from its environment."""
+    """Run a command with secrets removed from its environment.
+
+    Like subprocess.run(capture_output=True, text=True, timeout=timeout), through
+    sandbox.run_captured without resource limits (git, uv and the build's test runs): a launcher
+    in its own session stands between us and the command, so a test that signals its parent or
+    its process group cannot stop the build, and the whole group is killed at the end, so nothing
+    the command started outlives it. Raises subprocess.TimeoutExpired at the time limit.
+    """
     env = {k: v for k, v in os.environ.items() if not SECRET_VAR.search(k.upper())}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    return sandbox.run_captured(cmd, cwd, env, timeout, sandbox.NO_LIMITS)
 
 
 def clone_pinned(cand: Candidate, dest: Path) -> str:

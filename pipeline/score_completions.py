@@ -9,7 +9,7 @@
         agree  = oracle.check(task, body)          (--oracle rewarded: only where reward = 1)
         identical bodies of a task are scored once
   --> data/rollouts_<model>.jsonl  {"task_id", "i", "body", "reward", "oracle_agree",
-                                    "finish_reason", "info"}
+                                    "finish_reason", "text_sha", "info"}
   --> summary, printed and written to data/pilot_summary_<model>.json:
         p_hat per task (mean reward of its completions): distribution, share with 0 < p_hat < 1,
           overall, by prompt format (fim / chat) and by hole size (n_target_lines 1-3, 4-7,
@@ -18,8 +18,11 @@
           oracle disagrees with `pass`, see oracle.validity): overall, by Q_raw quartile, by
           probe status (some probe passes, or none) and by prompt format; the excluded tasks
           are counted by reason
+          also by probe status x Q_raw quartile (one table) and by hole size
         the share of completions cut at max_tokens (finish_reason "length"), overall and by format
-        completions with no usable code (extract_body gave ""), by format and by finish_reason
+        completions with no usable code (extract_body gave ""), by format and by finish_reason, and
+          why (prompts.no_code_cause: empty, only comments, not Python, unfinished, syntax error...)
+          with 3 examples per format / finish reason
 
 <model> comes from the completions file's name (completions_<model>.jsonl, written by the
 notebook for the model it actually ran): rollouts and summary of two models never overwrite
@@ -28,7 +31,11 @@ records (they do not depend on the model).
 
 Resumable: a task whose completions are all in the rollouts file is skipped; each task's rows
 are appended as soon as it is done; a task that fails is logged to data/debug/score_errors.jsonl
-and retried on the next run.
+and retried on the next run. A rollout made from ANOTHER completion with the same (task_id, i)
+stops the run (stale_rollouts): on 2026-12-22 the 20 tasks of a trial run were "resumed" from
+the trial's rollouts and never scored on the full run's completions. Each rollout keeps the
+sha256 of its completion's text (text_sha); an older rollout without it is checked by
+extracting its body again.
 
 Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training):
 
@@ -40,6 +47,7 @@ Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training)
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import multiprocessing
 import sys
@@ -97,6 +105,11 @@ def output_paths(completions: Path) -> dict[str, Path]:
 # ---------------------------------------------------------------- scoring one task
 
 
+def text_sha(text: str) -> str:
+    """The first 16 hex digits of the sha256 of a completion's text (stored in its rollout)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
 def compact(info: dict) -> dict:
     """reward.score's info without most of pytest's output (thousands of rows are kept)."""
     return {**info, "output": info["output"][-OUTPUT_KEPT:]}
@@ -126,6 +139,7 @@ def score_task(row: dict, spec: dict, completions: list[tuple[int, str, str | No
     cache = reward.RewardCache()  # per task: the worker lives long
     timeout = exercise_timeout(task)
     bodies = {i: prompts.extract_body(text, task, prompt_spec) for i, text, _ in completions}
+    texts = {i: text_sha(text) for i, text, _ in completions}
     results: dict[str, tuple[float, dict, dict]] = {}
     for body in dict.fromkeys(bodies.values()):  # each distinct body once, in order
         value, info = reward.score(task, body, timeout=timeout, cache=cache)
@@ -138,7 +152,7 @@ def score_task(row: dict, spec: dict, completions: list[tuple[int, str, str | No
     for i, _, finish_reason in completions:
         value, info, verdict = results[bodies[i]]
         rows.append({"task_id": task.task_id, "i": i, "body": bodies[i], "reward": value,
-                     "oracle_agree": verdict["agree"], "finish_reason": finish_reason,
+                     "oracle_agree": verdict["agree"], "finish_reason": finish_reason, "text_sha": texts[i],
                      "info": {"reward": compact(info),
                               "oracle": {k: verdict[k] for k in ("n_calls", "mismatch", "reason")}}})
     return rows
@@ -163,6 +177,39 @@ def done_keys(path: Path) -> set[tuple[str, int]]:
     if repair_tail(path):
         print(f"warning: dropped an incomplete last line of {path.as_posix()} (interrupted write)", file=sys.stderr)
     return {(r["task_id"], int(r["i"])) for r in read_jsonl(path)}
+
+
+def stale_rollouts(rollouts: list[dict], completions: dict[str, list[tuple[int, str, str | None]]],
+                   specs: dict[str, dict], exercises: dict[str, dict]) -> list[tuple[str, int]]:
+    """The rollouts that were NOT made from the completion now in the completions file.
+
+    A rollout with text_sha must match the sha of the completion's text. An older one (no
+    text_sha) must have the body extract_body gives for that text now. Rollouts of a completion
+    that is not in the file (or whose task has no spec or exercise) are not checked.
+
+    Args:
+        rollouts (list[dict]): lines of the rollouts file.
+        completions (dict): task_id -> [(i, text, finish_reason)] (group_completions).
+        specs (dict): task_id -> prompt spec.
+        exercises (dict): task_id -> exercise row.
+
+    Returns:
+        list[tuple[str, int]]: (task_id, i) of the stale rollouts, in file order.
+    """
+    texts = {(tid, i): text for tid, rows in completions.items() for i, text, _ in rows}
+    stale = []
+    for r in rollouts:
+        key = (r["task_id"], int(r["i"]))
+        if key not in texts:
+            continue
+        if r.get("text_sha") is not None:
+            if r["text_sha"] != text_sha(texts[key]):
+                stale.append(key)
+        elif r["task_id"] in specs and r["task_id"] in exercises:
+            body = prompts.extract_body(texts[key], task_of(exercises[r["task_id"]]), PromptSpec(**specs[r["task_id"]]))
+            if body != r["body"]:
+                stale.append(key)
+    return stale
 
 
 def make_jobs(completions: dict[str, list[tuple[int, str]]], specs: dict[str, dict], exercises: dict[str, dict],
@@ -322,9 +369,46 @@ def quartile_label(q: float | None, bounds: tuple | None) -> str:
     return "Q1" if q <= p25 else "Q2" if q <= median else "Q3" if q <= p75 else "Q4"
 
 
+PROBE_STATUSES = ("no probe passes", "some probe passes")
+QUARTILES = ("Q1", "Q2", "Q3", "Q4")
+EXAMPLES = 3  # examples of no usable code kept per format / finish reason
+
+
+def probe_status(exercise: dict) -> str:
+    """"some probe passes" if a probe of the exercise earned reward 1, else "no probe passes"."""
+    return "some probe passes" if any(v == 1.0 for v in exercise.get("probes", {}).values()) else "no probe passes"
+
+
+def no_code_causes(rollouts: list[dict], completions: dict[str, list[tuple[int, str, str | None]]],
+                   specs: dict[str, dict], exercises: dict[str, dict]) -> dict[tuple[str, int], dict]:
+    """Why each rollout with no usable code has none (prompts.no_code_cause on its completion).
+
+    Args:
+        rollouts (list[dict]): lines of the rollouts file.
+        completions (dict): task_id -> [(i, text, finish_reason)] (group_completions).
+        specs (dict): task_id -> prompt spec.
+        exercises (dict): task_id -> exercise row.
+
+    Returns:
+        dict: (task_id, i) -> {"cause", "detail", "text"} for every rollout with an empty body
+        whose completion, spec and exercise are known; "text" is the completion's start.
+    """
+    texts = {(tid, i): text for tid, rows in completions.items() for i, text, _ in rows}
+    found = {}
+    for r in rollouts:
+        key = (r["task_id"], int(r["i"]))
+        if r["body"] or key not in texts or r["task_id"] not in specs or r["task_id"] not in exercises:
+            continue
+        cause, detail = prompts.no_code_cause(texts[key], task_of(exercises[r["task_id"]]),
+                                              PromptSpec(**specs[r["task_id"]]))
+        found[key] = {"cause": cause, "detail": detail, "text": texts[key][:300]}
+    return found
+
+
 def summarize(rollouts: list[dict], exercises: dict[str, dict],
               validity: dict[str, tuple[bool, str | None]] | None = None,
-              formats: dict[str, str] | None = None) -> dict:
+              formats: dict[str, str] | None = None,
+              causes: dict[tuple[str, int], dict] | None = None) -> dict:
     """The pilot's numbers (see the module docstring).
 
     Args:
@@ -333,6 +417,7 @@ def summarize(rollouts: list[dict], exercises: dict[str, dict],
         validity (dict | None): task_id -> oracle.validity of its record; a task missing here
             counts as "not recorded". None = every task valid (no record available).
         formats (dict | None): task_id -> prompt format ("fim" / "chat"); missing = "unknown".
+        causes (dict | None): no_code_causes; None = no breakdown by cause.
 
     Returns:
         dict: n_tasks, n_completions, mean_reward, empty_bodies, finish_reason (length_share),
@@ -340,7 +425,11 @@ def summarize(rollouts: list[dict], exercises: dict[str, dict],
         as "fim / length"...), p_hat (p_hat_stats, by_size, and by_format: p_hat_stats,
         length_share and by_size per format), oracle_validity (n_valid, excluded tasks by reason,
         rewarded completions left out), q_raw_quartile_bounds (over the valid tasks), and
-        false_positives (overall, by_q_quartile, by_probe, by_format; valid tasks only).
+        false_positives (overall, by_q_quartile, by_probe, by_format, by_size, and
+        by_probe_and_q: probe status -> quartile -> rate; valid tasks only). With causes,
+        no_usable_code also has by_cause ("fim / stop" -> cause -> count) and examples ("fim /
+        stop" -> up to EXAMPLES {"task_id", "i", "cause", "detail", "text"}, of the most common
+        causes first).
     """
     formats = formats or {}
     by_task: dict[str, list[dict]] = {}
@@ -355,14 +444,19 @@ def summarize(rollouts: list[dict], exercises: dict[str, dict],
     q_raw = {tid: exercises.get(tid, {}).get("quality", {}).get("Q_raw") for tid in by_task}
     bounds = five_numbers(sorted(q for tid, q in q_raw.items() if q is not None and tid in valid))
     rewarded = [r for r in rollouts if r["reward"] == 1.0 and r["task_id"] in valid]
-    groups: dict[str, dict[str, list[dict]]] = {"by_q_quartile": {}, "by_probe": {}, "by_format": {}}
+    size = {tid: size_bucket(exercises.get(tid, {}).get("n_target_lines")) for tid in by_task}
+    groups: dict[str, dict[str, list[dict]]] = {"by_q_quartile": {}, "by_probe": {}, "by_format": {}, "by_size": {}}
+    joint: dict[str, dict[str, list[dict]]] = {}
     for r in rewarded:
-        groups["by_q_quartile"].setdefault(quartile_label(q_raw[r["task_id"]], bounds), []).append(r)
-        probes = exercises.get(r["task_id"], {}).get("probes", {})
-        status = "some probe passes" if any(v == 1.0 for v in probes.values()) else "no probe passes"
+        quartile = quartile_label(q_raw[r["task_id"]], bounds)
+        status = probe_status(exercises.get(r["task_id"], {}))
+        groups["by_q_quartile"].setdefault(quartile, []).append(r)
         groups["by_probe"].setdefault(status, []).append(r)
         groups["by_format"].setdefault(fmt[r["task_id"]], []).append(r)
-    size = {tid: size_bucket(exercises.get(tid, {}).get("n_target_lines")) for tid in by_task}
+        groups["by_size"].setdefault(size[r["task_id"]], []).append(r)
+        joint.setdefault(status, {}).setdefault(quartile, []).append(r)
+    size_order = [label for label, _, _ in SIZE_BUCKETS] + ["unknown"]
+    groups["by_size"] = {k: groups["by_size"][k] for k in size_order if k in groups["by_size"]}
     by_format = {}
     for name in sorted(set(fmt.values())):
         tasks = [tid for tid in by_task if fmt[tid] == name]
@@ -376,13 +470,27 @@ def summarize(rollouts: list[dict], exercises: dict[str, dict],
         no_code["by_finish_reason"].setdefault(finish[id(r)], []).append(r)
         no_code["by_format_and_finish_reason"].setdefault(f"{fmt[r['task_id']]} / {finish[id(r)]}", []).append(r)
     excluded = Counter(why for ok, why in verdict.values() if not ok)
+    by_cause: dict[str, Counter] = {}
+    examples: dict[str, list[dict]] = {}
+    if causes is not None:
+        for r in sorted(rollouts, key=lambda r: (r["task_id"], int(r["i"]))):
+            if (found := causes.get((r["task_id"], int(r["i"])))) is not None:
+                group = f"{fmt[r['task_id']]} / {finish[id(r)]}"
+                by_cause.setdefault(group, Counter())[found["cause"]] += 1
+                examples.setdefault(group, []).append({"task_id": r["task_id"], "i": int(r["i"]), **found})
+        for group, found in examples.items():  # one example of each of the most common causes, in order
+            order = [cause for cause, _ in by_cause[group].most_common()]
+            picked = [next(e for e in found if e["cause"] == cause) for cause in order][:EXAMPLES]
+            examples[group] = picked + [e for e in found if e not in picked][:EXAMPLES - len(picked)]
     return {
         "n_tasks": len(by_task), "n_completions": len(rollouts),
         "mean_reward": round(sum(r["reward"] for r in rollouts) / len(rollouts), 4) if rollouts else None,
         "empty_bodies": sum(1 for r in rollouts if not r["body"]),
         "finish_reason": length_share(rollouts),
         "no_usable_code": {"overall": empty_share(rollouts),
-                           **{k: {g: empty_share(v) for g, v in sorted(group.items())} for k, group in no_code.items()}},
+                           **{k: {g: empty_share(v) for g, v in sorted(group.items())} for k, group in no_code.items()},
+                           **({"by_cause": {g: dict(c.most_common()) for g, c in sorted(by_cause.items())},
+                               "examples": dict(sorted(examples.items()))} if causes is not None else {})},
         "p_hat": {**p_hat_stats(list(p_hat.values())), "by_size": p_hat_by_size(list(by_task), p_hat, size),
                   "by_format": by_format},
         "oracle_validity": {"n_valid": len(valid), "excluded": dict(excluded.most_common()),
@@ -390,7 +498,10 @@ def summarize(rollouts: list[dict], exercises: dict[str, dict],
                                                        if r["reward"] == 1.0 and r["task_id"] not in valid)},
         "q_raw_quartile_bounds": bounds,
         "false_positives": {"overall": rate(rewarded),
-                            **{k: {g: rate(v) for g, v in sorted(group.items())} for k, group in groups.items()}},
+                            **{k: {g: rate(v) for g, v in (group.items() if k == "by_size" else sorted(group.items()))}
+                               for k, group in groups.items()},
+                            "by_probe_and_q": {status: {q: rate(joint[status][q]) for q in sorted(joint[status])}
+                                               for status in sorted(joint)}},
     }
 
 
@@ -425,6 +536,8 @@ def summary_lines(s: dict) -> list[str]:
             lines.append(p_line(f"  {name}, lines {label}", g))
     lines.append("  no usable code: " + ", ".join(
         f"{k} {v['n_empty']}/{v['n']}" for k, v in s["no_usable_code"]["by_format_and_finish_reason"].items()))
+    for group, counts in s["no_usable_code"].get("by_cause", {}).items():
+        lines.append(f"    {group}, by cause: " + ", ".join(f"{cause} {k}" for cause, k in counts.items()))
     v = s["oracle_validity"]
     lines.append(f"  oracle valid (disagrees with `pass`): {v['n_valid']}/{s['n_tasks']} tasks; excluded: "
                  + (", ".join(f"{k} {why}" for why, k in v["excluded"].items()) or "none")
@@ -447,6 +560,37 @@ def summary_lines(s: dict) -> list[str]:
         lines.append(fp(label, r))
     for label, r in s["false_positives"]["by_format"].items():
         lines.append(fp(f"format {label}", r))
+    for label, r in s["false_positives"].get("by_size", {}).items():
+        lines.append(fp(f"lines {label}", r))
+    lines.extend(joint_table(s["false_positives"].get("by_probe_and_q", {})))
+    return lines
+
+
+def joint_table(table: dict[str, dict[str, dict]]) -> list[str]:
+    """The false-positive rate by probe status (rows) x Q_raw quartile (columns), with counts.
+
+    Args:
+        table (dict): probe status -> quartile -> rate() (summarize's by_probe_and_q).
+
+    Returns:
+        list[str]: a header and one line per probe status; each cell "rate (disagree/with a
+        verdict)", "-" where no rewarded completion falls.
+    """
+    if not table:
+        return []
+    columns = [q for q in QUARTILES if any(q in row for row in table.values())]
+    columns += sorted({q for row in table.values() for q in row} - set(columns))
+
+    def cell(r: dict | None) -> str:
+        """One cell of the table."""
+        if r is None or r["n_with_verdict"] == 0:
+            return "-"
+        return f"{100 * r['rate']:.0f} % ({r['n_disagree']}/{r['n_with_verdict']})"
+
+    lines = ["  false positives by probe status x Q_raw quartile (disagree / with a verdict):",
+             "    " + " " * 18 + "".join(f"{q:>17}" for q in columns)]
+    for status in [p for p in PROBE_STATUSES if p in table] + sorted(set(table) - set(PROBE_STATUSES)):
+        lines.append(f"    {status:<18}" + "".join(f"{cell(table[status].get(q)):>17}" for q in columns))
     return lines
 
 
@@ -492,7 +636,13 @@ def main(argv: list[str] | None = None) -> None:
                 sys.exit(f"error: {Path(getattr(args, name)).as_posix()} not found")
         completions = group_completions(read_jsonl(Path(args.completions)))
         specs = {r["task_id"]: r["spec"] for r in read_jsonl(Path(args.prompts))}
-        jobs, skipped = make_jobs(completions, specs, exercises, done_keys(out))
+        done = done_keys(out)  # also repairs a cut last line
+        if stale := stale_rollouts(read_jsonl(out) if out.exists() else [], completions, specs, exercises):
+            tasks = sorted({tid for tid, _ in stale})
+            sys.exit(f"error: {len(stale)} rollouts of {len(tasks)} tasks in {out.as_posix()} were made from other "
+                     f"completions than {Path(args.completions).as_posix()} (e.g. {tasks[0]}): a trial's "
+                     "rollouts? Move the file aside, or remove those tasks' lines, then rerun")
+        jobs, skipped = make_jobs(completions, specs, exercises, done)
         n_todo = sum(len(job[2]) for job in jobs)
         print(f"{sum(map(len, completions.values()))} completions of {len(completions)} tasks: {n_todo} to score "
               f"now ({len(jobs)} tasks), {args.workers} worker(s), oracle on {args.oracle}", flush=True)
@@ -509,8 +659,12 @@ def main(argv: list[str] | None = None) -> None:
     calls_dir = Path(args.calls_dir)
     validity = {tid: oracle.validity(oracle.load_record(tid, calls_dir)) for tid in {r["task_id"] for r in rollouts}}
     prompts_file = Path(args.prompts)
-    formats = ({r["task_id"]: r["spec"]["format"] for r in read_jsonl(prompts_file)} if prompts_file.exists() else {})
-    summary = summarize(rollouts, exercises, validity, formats)
+    specs = {r["task_id"]: r["spec"] for r in read_jsonl(prompts_file)} if prompts_file.exists() else {}
+    formats = {tid: spec["format"] for tid, spec in specs.items()}
+    completions_file = Path(args.completions)
+    causes = (no_code_causes(rollouts, group_completions(read_jsonl(completions_file)), specs, exercises)
+              if completions_file.exists() else None)
+    summary = summarize(rollouts, exercises, validity, formats, causes)
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"\nsummary of {out.as_posix()} (also in {summary_path.as_posix()}):")

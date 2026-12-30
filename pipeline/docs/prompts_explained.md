@@ -4,7 +4,9 @@
 > back, the worked example and the quiz. Pilot step 3 added `model_slug`, `model_input` and the
 > `chat_template` and `generation` sections of config.yaml (for `make_prompts.py` and the Kaggle
 > notebook). After the Kaggle trial: `model.kind` (a base model gets FIM prompts only), FIM
-> comments as the FIM variation, `prompts_slug`, and `cut_at_dedent` in `extract_body`.
+> comments as the FIM variation, `prompts_slug`, and `cut_at_dedent` in `extract_body`. After the
+> 1.5B pilot: `answer_lines` (extract_body's steps before its last check, shared) and
+> `no_code_cause` (why an answer has no usable code), with `looks_like_python`.
 
 ## 1. Overview
 
@@ -344,9 +346,12 @@ only one left and it is not short.
 **`strip_blank_edges`:** drop blank lines at both ends. A hole never starts or ends with a blank
 line.
 
-### `extract_body`
+### `answer_lines` and `extract_body`
 
-**Signature:** `extract_body(raw, task, spec, config=None) -> str`
+**Signatures:** `answer_lines(raw, task, spec, config=None) -> list[str]` (steps 1-6 below: the
+lines left, not checked, not re-indented) and `extract_body(raw, task, spec, config=None) -> str`
+(`answer_lines`, then steps 7-8). `no_code_cause` calls `answer_lines` too, so the two can never
+disagree about what is left of an answer.
 
 **Steps:**
 
@@ -374,6 +379,46 @@ closed, prose around the fence, prose without a fence, marker kept),
 `test_unusable_answers_give_an_empty_body` (7 cases), `test_a_different_correct_answer_is_kept`,
 and `test_real_prompts` (marker `realtasks`: all 544 real tasks rendered in both formats, and
 each target read back exactly as a FIM answer and as a fenced chat answer).
+
+### `looks_like_python` and `no_code_cause`
+
+**Purpose:** `no_code_cause(raw, task, spec, config=None) -> (cause, detail)` says why
+`extract_body` gives `""` for an answer, for the pilot summary (`score_completions.py`). The causes
+(`NO_CODE_CAUSES`), checked in this order:
+
+| cause | when | detail |
+|---|---|---|
+| `empty` | nothing but white space before the first stop string | |
+| `only an echo of the prompt` | the cuts (repeated code around the hole, the comment or marker the prompt showed) leave nothing | |
+| `only comments` | every line left is a comment | |
+| `unfinished (open bracket, string or block at the end)` | a bracket never closed, a triple-quoted string never ended, or a block header with no body on the last line | the parser's message and line |
+| `not Python (prose or another language)` | more than half of the lines left that are not comments fail `looks_like_python` | the first such line |
+| `syntax error` | any other parse error | the parser's message and line (counted in the answer's lines) |
+
+It returns `("usable", "")` for an answer `extract_body` does turn into a body.
+
+**`looks_like_python(line)`:** whether one line could be part of Python code, even wrong code. A
+line of a longer statement does not parse alone, so it is also tried in the wrappers of
+`LINE_WRAPS`: inside `()`, `[]`, `{}` or a call (`"a": 1,` of a dict), with a closing bracket
+(`foo(`), as a block header with a body, also with the `:` a model forgot (`if x is None`), and
+after an `if` or a `try` (`else:`, `except E:`). A line that still fails is code with a mistake if
+Python can tokenize it, every operator is a Python operator (not `` ` ``, `$` or `?`), and it does
+not start with two plain names (Python only starts a statement with two names when the first is a
+keyword: `return x if ok else raise E` is code, `Here is the code` and Chinese prose are not).
+
+**Why "unfinished" before "not Python":** a cut-off docstring is prose inside an open string: by
+its lines alone it would look like prose, but the answer simply never closed it.
+
+**On the 1.5B pilot** (206 completions that stopped by themselves and have no usable code): only
+comments 113, syntax error 54, unfinished 17, empty 11, only an echo of the prompt 8, not Python 3.
+More than half are a comment where the code should be (`# Implement the missing lines.`,
+`# TODO: implement`, a comment on the next step): the FIM comment above the hole invites more
+comments. The syntax errors are mostly one-line answers (`if bundle_root is None` without its
+`:`, `raise` inside an expression) and literal `<|cursor|>` text the model writes.
+
+**Tests:** `test_looks_like_python` (dict lines, open calls, `else:`, a forgotten `:`, a keyword
+with a mistake, prose, PowerShell, Chinese prose), `test_no_code_cause` (every cause, the line
+numbering of the parser's message, and the agreement with `extract_body`).
 
 ## 3. Worked example (toy repo `minicalc`)
 

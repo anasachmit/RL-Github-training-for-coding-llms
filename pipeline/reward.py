@@ -4,7 +4,9 @@ score(task, body) puts `body` in the task's hole and returns (reward, info). The
 only if EVERY requested test (by default the task's covering tests T_f) has its setup, its call
 and its teardown each reported "passed" in pytest's report log, and the report shows that the
 session ended normally. Anything else gives 0.0: a parse error, a test that fails,
-a test that never ran, a missing or cut-off report, a wall-clock timeout.
+a test that never ran, a missing or cut-off report, a wall-clock timeout, a test process (or the
+launcher above it) killed by a signal: info["sandbox"] says why. An answer that signals its
+parent gets 0.0 even if pytest still had time to finish and report every test as passed.
 
 Three rules make the reward trustworthy:
 
@@ -30,6 +32,11 @@ Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training)
   python3 reward.py                  # self-check on real tasks: one per repo
   python3 reward.py --per-repo 2 --workers 8
 
+pytest runs through sandbox.run: a launcher in its own session between this process and
+pytest, memory/process/file-size limits, and the whole process group killed at the end. An
+answer that loops, eats memory, forks, calls os._exit, kills its parent or its process group
+gets 0.0 and never stops the caller (see sandbox.py).
+
 WARNING: this runs the repos' tests with model-written code in them. Run it inside
 WSL/Docker/a VM, never on a machine with secrets in reach. The copy protects work/repos from
 mistakes, not from an answer that deliberately searches the disk (see docs/reward_explained.md).
@@ -43,8 +50,6 @@ import hashlib
 import json
 import os
 import shutil
-import signal
-import subprocess
 import sys
 import tempfile
 import threading
@@ -55,6 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import extract
+import sandbox
 from corpus import SECRET_VAR, read_jsonl
 from extract import DATA, Task
 from holes import decode_source, parse
@@ -284,50 +290,6 @@ def pytest_command(python: Path, tests: Sequence[str], report: Path) -> list[str
             f"--timeout={PER_TEST_TIMEOUT}", "-p", GUARD_MODULE, f"--report-log={report}", *tests]
 
 
-def kill_tree(proc: subprocess.Popen) -> None:
-    """Kill a process and, on Linux/macOS, every process it started.
-
-    Args:
-        proc (subprocess.Popen): a process started with start_new_session=True (POSIX).
-    """
-    if os.name != "nt":
-        try:
-            # The whole process group: an answer may start a child that outlives pytest.
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass  # nothing left to kill
-    elif proc.poll() is None:
-        proc.kill()  # Windows (only used by the tests): the main process only
-
-
-def run_isolated(cmd: list[str], cwd: Path, env: dict[str, str], timeout: float,
-                 output: Path) -> tuple[int | None, bool]:
-    """Run a command with a wall-clock limit, its output in a file, and kill everything it left.
-
-    Args:
-        cmd (list[str]): the command.
-        cwd (Path): its working directory.
-        env (dict[str, str]): its environment.
-        timeout (float): seconds before it is killed.
-        output (Path): file receiving stdout and stderr.
-
-    Returns:
-        tuple[int | None, bool]: (exit code, None if killed; whether the time ran out).
-    """
-    with output.open("wb") as out:
-        # Output to a file, not a pipe: a child process that keeps the pipe open would make
-        # reading it wait forever, even after pytest itself was killed.
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
-        try:
-            return proc.wait(timeout=timeout), False
-        except subprocess.TimeoutExpired:
-            return None, True
-        finally:
-            kill_tree(proc)  # on success too: whatever the answer started must not keep running
-            proc.wait()
-
-
 @dataclass(frozen=True)
 class Report:
     """What a pytest report log says.
@@ -455,8 +417,8 @@ def new_info(n_tests: int) -> dict:
         dict: every key score() reports (see score).
     """
     return {"parse_error": None, "timeout": False, "report": "missing", "n_tests": n_tests, "n_passed": 0,
-            "not_passed": [], "returncode": None, "task_module_loaded": None, "error": None,
-            "seconds": 0.0, "cached": False, "output": ""}
+            "not_passed": [], "returncode": None, "sandbox": None, "task_module_loaded": None,
+            "error": None, "seconds": 0.0, "cached": False, "output": ""}
 
 
 def evaluate(task: Task, body: str, tests: list[str], timeout: float) -> tuple[float, dict]:
@@ -486,19 +448,20 @@ def evaluate(task: Task, body: str, tests: list[str], timeout: float) -> tuple[f
     if not paths.python.exists():
         raise FileNotFoundError(f"{paths.python} not found (corpus.py build creates the repo envs)")
 
-    sandbox = Path(tempfile.mkdtemp(prefix="reward-", dir=TMP_ROOT))
+    folder = Path(tempfile.mkdtemp(prefix="reward-", dir=TMP_ROOT))
     try:
-        copy = sandbox / "repo"
+        copy = folder / "repo"
         # symlinks=True: copy a link as a link, never the (possibly huge) tree it points to.
         shutil.copytree(paths.repo, copy, ignore=COPY_IGNORE, symlinks=True)
         (copy / task.file_path).write_bytes(text.encode(encoding))
-        plugin_dir = sandbox / "plugin"
+        plugin_dir = folder / "plugin"
         plugin_dir.mkdir()
         (plugin_dir / f"{GUARD_MODULE}.py").write_text(GUARD_SOURCE, encoding="utf-8")
-        report, loaded, output = sandbox / "report.jsonl", sandbox / "loaded.json", sandbox / "output.txt"
+        report, loaded, output = folder / "report.jsonl", folder / "loaded.json", folder / "output.txt"
         env = sandbox_env([*import_roots(copy, task.file_path), plugin_dir], {"REWARD_GUARD_OUT": str(loaded)})
-        info["returncode"], info["timeout"] = run_isolated(pytest_command(paths.python, tests, report),
-                                                           copy, env, timeout, output)
+        # sandbox.run: launcher, limits, group kill; an answer that misbehaves cannot stop us.
+        outcome = sandbox.run(pytest_command(paths.python, tests, report), copy, env, timeout, output)
+        info["returncode"], info["timeout"], info["sandbox"] = outcome.returncode, outcome.timed_out, outcome.reason
         info["output"] = tail(output)
         result = read_report(report)
         files = read_loaded_files(loaded)
@@ -509,14 +472,16 @@ def evaluate(task: Task, body: str, tests: list[str], timeout: float) -> tuple[f
                 info["error"] = (f"isolation: the tests imported {len(leaked)} file(s) of the original "
                                  f"checkout instead of the copy, e.g. {leaked[0]}")
     finally:
-        remove_tree(sandbox)
+        remove_tree(folder)
 
     if result is not None:
         info["report"] = "complete" if result.complete else "incomplete"
         info["n_passed"] = sum(1 for t in tests if t in result.passed)
         info["not_passed"] = [t for t in tests if t not in result.passed][:MAX_LISTED]
+    # info["sandbox"] is None: pytest ended by itself. Not None also covers an answer that killed
+    # pytest's parent (the launcher): pytest may still finish its report before the group kill.
     ok = (result is not None and result.complete and info["n_passed"] == len(tests)
-          and not info["timeout"] and info["error"] is None)
+          and not info["timeout"] and info["error"] is None and info["sandbox"] is None)
     info["seconds"] = round(time.monotonic() - t0, 3)
     return (1.0 if ok else 0.0), info
 
@@ -544,6 +509,9 @@ def score(task: Task, body: str, tests: Sequence[str] | None = None, timeout: fl
             n_tests, n_passed (int): requested tests, and how many fully passed;
             not_passed (list[str]): up to MAX_LISTED requested tests that did not fully pass;
             returncode (int | None): pytest's exit code, for diagnosis only (NEVER the reward);
+                -N if signal N killed it, None if killed at the time limit or with its launcher;
+            sandbox (str | None): why pytest did not end by itself with an exit code (time limit,
+                a signal, its launcher killed by the answer: see sandbox.Outcome); None otherwise;
             task_module_loaded (bool | None): whether the tests imported the task's file (None:
                 unknown, pytest did not end normally);
             error (str | None): an isolation problem (the original checkout was imported);
