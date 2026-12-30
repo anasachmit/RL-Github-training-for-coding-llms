@@ -1,9 +1,8 @@
 # mutants.py explained
 
-> Status: **Q3 complete** (one step): mutants, quality, the command-line check, the worked example
-> and the quiz. Pilot step 1: the full-suite runs (`k_full`, `Q_rel`) are off by default and
-> become an audit option, `full_suite=True` / `--full-suite` (see "Why the full suite is off by
-> default" below).
+> **Stage 4b, the mutation score.** Small mutations of the original code (a constant, an operator,
+> a deleted statement); `Q_raw` is the share of them the covering tests catch.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

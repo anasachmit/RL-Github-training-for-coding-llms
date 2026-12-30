@@ -13,7 +13,7 @@ needs B1's coverage data, which it measures when work/cov/<id>.coverage does not
 
 Run it like extract.py, from the folder that holds data/ and work/ (in WSL: ~/repos_for_training):
 
-  python3 /mnt/c/.../repos_for_training/compare_strategies.py --repo he-yufeng/CoreCoder
+  python3 /mnt/c/.../pipeline/compare_strategies.py --repo he-yufeng/CoreCoder
 
 WARNING: the verification sample runs the repos' tests (code from GitHub): run it inside WSL.
 """

@@ -1,6 +1,8 @@
 # resplit.py explained
 
-> Status: **S0 complete** (one step): the date split, its worked example and its quiz.
+> **Train / test split.** Splits the repos by date, so that held-out tasks come from repos the
+> training set never saw, and relabels every file derived from them.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

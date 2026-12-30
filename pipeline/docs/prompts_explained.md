@@ -1,12 +1,8 @@
 # prompts.py explained
 
-> Status: **P1 complete** (one step): config.yaml, the prompt specs, rendering, reading answers
-> back, the worked example and the quiz. Pilot step 3 added `model_slug`, `model_input` and the
-> `chat_template` and `generation` sections of config.yaml (for `make_prompts.py` and the Kaggle
-> notebook). After the Kaggle trial: `model.kind` (a base model gets FIM prompts only), FIM
-> comments as the FIM variation, `prompts_slug`, and `cut_at_dedent` in `extract_body`. After the
-> 1.5B pilot: `answer_lines` (extract_body's steps before its last check, shared) and
-> `no_code_cause` (why an answer has no usable code), with `looks_like_python`.
+> **Stage 6a, how a task is shown and how the answer is read back.** FIM (or chat) prompts with
+> controlled variations, and `extract_body`, which turns a raw completion into the hole's lines.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

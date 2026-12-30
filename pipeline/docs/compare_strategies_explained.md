@@ -1,6 +1,8 @@
 # compare_strategies.py explained
 
-> Status: **Part C complete** (one step): the comparison script, its worked example and its quiz.
+> **Research tool.** Runs every hole strategy on one repo and compares how many verified tasks
+> each one yields, to choose which strategies to extract.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

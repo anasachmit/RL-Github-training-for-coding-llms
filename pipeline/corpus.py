@@ -9,7 +9,7 @@ Two subcommands:
 
 Usage:
   export GITHUB_TOKEN=...            # fine-grained token, public read-only
-  python corpus.py search --created-after 2025-01-01 --max-candidatecds 300
+  python corpus.py search --created-after 2025-01-01 --max-candidates 300
   python corpus.py build --limit 300
 
 WARNING: `build` runs code downloaded from GitHub (setup scripts and tests).

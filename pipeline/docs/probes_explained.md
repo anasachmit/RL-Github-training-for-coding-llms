@@ -1,7 +1,9 @@
 # probes.py explained
 
-> Status: **Q2 complete** (one step): the probes, their report, the command-line check, the worked
-> example and the quiz.
+> **Stage 4a, cheap fake answers.** Scores six lazy answers (`return None`, `return True`, ...)
+> with the reward: one that earns 1.0 means the tests cannot tell that shortcut from the real
+> code.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

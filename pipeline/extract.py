@@ -24,7 +24,7 @@ Run it from the folder that holds data/ and work/ (in WSL: ~/repos_for_training)
 is relative to the CURRENT directory, never to this file's location:
 
   cd ~/repos_for_training && source .venv/bin/activate
-  python3 /mnt/c/.../repos_for_training/extract.py coverage --repo he-yufeng/CoreCoder
+  python3 /mnt/c/.../pipeline/extract.py coverage --repo he-yufeng/CoreCoder
 
 WARNING: `coverage` runs the repo's tests, i.e. code downloaded from GitHub. Run it inside
 WSL/Docker/a VM, never on a machine with secrets in reach (same rule as corpus.py build).

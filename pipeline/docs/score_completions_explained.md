@@ -1,16 +1,8 @@
 # score_completions.py explained
 
-> Status: **pilot step 3c complete**: rollouts, the summary, the worked example and the quiz.
-> Then: the false-positive rate only on oracle-valid tasks, breakdowns by prompt format, and the
-> share of completions cut at `max_tokens`. After the Kaggle trial: output files named after the
-> completions' model (several models never overwrite each other), `p_hat` by hole size, and "no
-> usable code" by format and finish reason. **2026-12-22:** every pytest and replay process runs
-> through `sandbox.py`: an answer that loops, eats memory, forks or signals its parent costs its own
-> reward (0, with `info.reward.sandbox` saying why), never the run. Then: the false-positive rate
-> by probe status x Q_raw quartile (one table) and by hole size; the causes of "no usable code"
-> (`prompts.no_code_cause`) with examples; and each rollout keeps the sha256 of its completion
-> (`text_sha`): a run refuses to resume over rollouts made from other completions (it happened:
-> 20 trial tasks were never scored on the full run's completions, see `docs/oracle_audit.md`).
+> **Stage 7, the pilot.** Scores sampled completions with the reward and the oracle, then
+> summarizes learnability (`p_hat`) and the reward's false-positive rate by task signal.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 

@@ -1,7 +1,7 @@
 .venv/
-repos_for_training/work/
+pipeline/work/
 *.bak
 __pycache__/
-repos_for_training/data/
+pipeline/data/
 .pytest_cache/
 .hypothesis/

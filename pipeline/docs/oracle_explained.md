@@ -1,13 +1,9 @@
 # oracle.py explained
 
-> Status: **pilot step 2 complete**: record, check, the command line, the src-layout proof, the
-> worked example and the quiz. Then **oracle validity**: recording also replays `pass`, and
-> `oracle_valid` (record format 2) says whether the oracle can tell `pass` from the original.
-> **Hardened 2026-12-22:** the recording and every replay run through `sandbox.py` (launcher,
-> limits, group kill); a replay ended by a signal, or whose launcher was killed, disagrees, and
-> the mismatch says why. Then **record format 3**: each recorded call keeps the ids of the tests
-> that made it (`tests`), so that a task's calls can later be split by test file into a reward
-> set and a held-out set (`file_split`); version-2 records are still read.
+> **Stage 5, a second opinion on the reward.** Records the calls the tests make to the function,
+> then replays them on an answer: a rewarded answer that behaves differently is a false positive
+> of the tests.
+> See the [README](../../README.md) for the whole pipeline.
 
 ## 1. Overview
 
